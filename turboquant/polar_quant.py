@@ -38,6 +38,10 @@ class PolarQuantizer:
         batch, seq, heads, dim = calibration_data.shape
         grouped = calibration_data.reshape(-1, self.group_size)
 
+        # Normalize vectors before learning codebook
+        norms = grouped.norm(dim=-1, keepdim=True)
+        grouped = grouped / norms.clamp(min=1e-6)
+
         # Subsample if too large
         max_samples = 10000
         if grouped.shape[0] > max_samples:
@@ -67,8 +71,11 @@ class PolarQuantizer:
         # Compute per-group L2 norms as scales
         scales = grouped.norm(dim=-1)  # [batch, seq, heads, num_groups]
 
-        # Quantize: find nearest codebook entry per group (on raw vectors)
-        flat_grouped = grouped.reshape(-1, self.group_size)
+        # Normalize before quantizing
+        normalized_grouped = grouped / scales.unsqueeze(-1).clamp(min=1e-6)
+
+        # Quantize: find nearest codebook entry per group (on normalized vectors)
+        flat_grouped = normalized_grouped.reshape(-1, self.group_size)
         indices = self.learner.quantize(flat_grouped)
         indices = indices.reshape(batch, seq, heads, self.num_groups)
 

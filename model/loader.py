@@ -14,6 +14,7 @@ def load_bitnet(
     dtype: torch.dtype = torch.bfloat16,
     trust_remote_code: bool = False,
     verbose: bool = True,
+    load_in_8bit: bool = True,  # Kept for API compatibility; not used (conflicts with BitNetQuantConfig)
 ) -> tuple:
     """Load BitNet b1.58 2B4T with correct weight conversion.
 
@@ -23,6 +24,7 @@ def load_bitnet(
         dtype: data type for model weights.
         trust_remote_code: allow loading custom model code.
         verbose: print loading status.
+        load_in_8bit: (ignored) BitNet model uses its own BitNetQuantConfig.
 
     Returns:
         (model, tokenizer) tuple.
@@ -35,12 +37,14 @@ def load_bitnet(
     if verbose:
         print(f"Loading BitNet model from {model_path}...")
 
-    # Load model — use dtype param (NOT torch_dtype, deprecated in transformers 5.10.1)
+    # BitNet model has its own quantization config (BitNetQuantConfig).
+    # Don't pass BitsAndBytesConfig - it conflicts.
+    # Use device_map="auto" to offload layers to CPU if GPU VRAM is insufficient.
     model = AutoModelForCausalLM.from_pretrained(
         model_path,
         trust_remote_code=trust_remote_code,
         dtype=dtype,
-        device_map=device,
+        device_map="auto" if device == "cuda" else "cpu",
     )
 
     if verbose:

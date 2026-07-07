@@ -31,6 +31,7 @@ class CodebookLearner:
         flat = data.reshape(-1, data.shape[-1]).float()
         n = flat.shape[0]
         feature_dim = flat.shape[1]
+        device = flat.device
 
         if n < num_entries:
             # Not enough data to cluster — tile to fill
@@ -38,22 +39,21 @@ class CodebookLearner:
             flat = flat.repeat(repeats, 1)[:num_entries]
             n = num_entries
 
-        # Initialize centroids via farthest-point sampling
-        indices = torch.randperm(n)[:num_entries]
+        # Initialize centroids via random sampling
+        indices = torch.randperm(n, device=device)[:num_entries]
         centroids = flat[indices].clone()
 
         for _ in range(num_iters):
             # Assign each point to nearest centroid
             dists = torch.cdist(flat.unsqueeze(0), centroids.unsqueeze(0)).squeeze(0)
-            assignments = dists.argmin(dim=1)
+            assignments = dists.argmin(dim=1)  # [n]
 
-            # Update centroids
+            # Vectorized centroid update via scatter_add
             new_centroids = torch.zeros_like(centroids)
-            counts = torch.zeros(num_entries, device=centroids.device)
-            for i in range(n):
-                c = assignments[i]
-                new_centroids[c] += flat[i]
-                counts[c] += 1
+            counts = torch.zeros(num_entries, dtype=flat.dtype, device=centroids.device)
+            idx_exp = assignments.unsqueeze(1).expand(-1, feature_dim)
+            new_centroids.scatter_add_(0, idx_exp, flat)
+            counts.scatter_add_(0, assignments, torch.ones(n, dtype=flat.dtype, device=flat.device))
 
             # Avoid empty clusters
             empty = counts == 0
@@ -62,7 +62,7 @@ class CodebookLearner:
 
             # Re-initialize empty clusters with random points
             if empty.any():
-                rand_idx = torch.randperm(n)[:empty.sum()]
+                rand_idx = torch.randperm(n, device=flat.device)[:empty.sum()]
                 new_centroids[empty] = flat[rand_idx]
 
             centroids = new_centroids
@@ -83,7 +83,8 @@ class CodebookLearner:
             raise RuntimeError("Codebook not learned. Call learn_codebook() first.")
 
         flat = data.reshape(-1, data.shape[-1]).float()
-        dists = torch.cdist(flat.unsqueeze(0), self.codebook.unsqueeze(0)).squeeze(0)
+        codebook = self.codebook.to(flat.device)
+        dists = torch.cdist(flat.unsqueeze(0), codebook.unsqueeze(0)).squeeze(0)
         indices = dists.argmin(dim=1)
         return indices.reshape(data.shape[:-1])
 
@@ -99,7 +100,8 @@ class CodebookLearner:
         if self.codebook is None:
             raise RuntimeError("Codebook not learned. Call learn_codebook() first.")
 
-        return self.codebook[indices]
+        codebook = self.codebook.to(indices.device)
+        return codebook[indices]
 
     def save_codebook(self, path: str):
         """Persist codebook to JSON file."""

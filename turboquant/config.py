@@ -20,10 +20,10 @@ class TurboQuantConfig:
     rotation_seed: int = 42
     """Random seed for reproducible rotations."""
 
-    group_size: int = 64
+    group_size: int = 4
     """Number of elements per quantization group for scale factors."""
 
-    codebook_size: int = 16
+    codebook_size: int = 256
     """Number of entries in the PolarQuant codebook (2^polar_bits)."""
 
     num_layers: int = 30

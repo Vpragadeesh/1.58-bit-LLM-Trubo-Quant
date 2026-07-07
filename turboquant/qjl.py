@@ -73,5 +73,5 @@ class QJLCorrector:
         return reconstructed
 
     def compute_norm(self, residual: torch.Tensor) -> float:
-        """Compute L2 norm of residual for dequantization scaling."""
-        return residual.norm().item()
+        """Compute average L2 norm per vector for dequantization scaling."""
+        return residual.norm(dim=-1).mean().item()

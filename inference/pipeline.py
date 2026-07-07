@@ -27,10 +27,18 @@ class TurboQuantPipeline:
         turboquant_config: TurboQuantConfig | None = None,
         device: str = "cpu",
         verbose: bool = True,
+        load_in_8bit: bool = True,
     ):
         self.config = turboquant_config or TurboQuantConfig()
-        self.model, self.tokenizer = load_bitnet(model_path, device, verbose=verbose)
+        self.model, self.tokenizer = load_bitnet(
+            model_path, device, verbose=verbose, load_in_8bit=load_in_8bit
+        )
         self._device = device
+        # Resolve actual device after device_map='auto' (layers may land on cuda)
+        try:
+            self._model_device = next(self.model.parameters()).device
+        except StopIteration:
+            self._model_device = torch.device(device)
         self._num_layers = len(self.model.model.layers)
 
         # Keep a reference to the active cache so callers can inspect it
@@ -81,9 +89,9 @@ class TurboQuantPipeline:
         tq_cache = TurboQuantDynamicCache(cfg)
         self.tq_cache = tq_cache
 
-        # Tokenize
+        # Tokenize and move to model device
         inputs = self.tokenizer(prompt, return_tensors="pt")
-        input_ids = inputs["input_ids"]
+        input_ids = inputs["input_ids"].to(self._model_device)
         prompt_len = input_ids.shape[-1]
 
         start_time = time.perf_counter()
@@ -116,14 +124,14 @@ class TurboQuantPipeline:
             if next_token == self.tokenizer.eos_token_id:
                 break
 
-            # Build single-token input tensor
+            # Build single-token input tensor on the correct device
             next_token_tensor = torch.tensor(
-                [[next_token]], dtype=input_ids.dtype
+                [[next_token]], dtype=input_ids.dtype, device=self._model_device
             )
 
             # Position ID for correct RoPE embedding
             position_id = prompt_len + step
-            position_ids = torch.tensor([[position_id]], dtype=torch.long)
+            position_ids = torch.tensor([[position_id]], dtype=torch.long, device=self._model_device)
 
             # Forward with compressed cache — model reads dequantized KV from
             # tq_cache and appends new token's KV into it (also compressed).

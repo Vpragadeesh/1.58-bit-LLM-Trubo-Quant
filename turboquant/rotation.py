@@ -1,31 +1,23 @@
 import math
 import torch
-import torch.nn as nn
 
 
-def _fwht(x: torch.Tensor, n: int) -> torch.Tensor:
-    """Correct in-place Fast Walsh-Hadamard Transform along last dimension.
-
-    Works on arbitrary batch dimensions. Preserves L2 norm and is self-inverse.
-    """
-    x = x.clone()
-    h = 1
-    while h < n:
-        for i in range(0, n, h * 2):
-            for j in range(i, i + h):
-                a = x[..., j].clone()
-                b = x[..., j + h].clone()
-                x[..., j] = a + b
-                x[..., j + h] = a - b
-        h *= 2
-    return x / math.sqrt(n)
+def _build_hadamard_matrix(n: int) -> torch.Tensor:
+    """Build the full [n, n] Hadamard matrix recursively."""
+    if n == 1:
+        return torch.ones(1, 1)
+    h_half = _build_hadamard_matrix(n // 2)
+    top = torch.cat([h_half, h_half], dim=1)
+    bot = torch.cat([h_half, -h_half], dim=1)
+    return torch.cat([top, bot], dim=0)
 
 
 class HadamardRotation:
     """Randomized Hadamard rotation for spreading outliers before quantization.
 
-    Uses Fast Walsh-Hadamard Transform (FWHT) with random sign flips.
-    Complexity: O(n^2) for loop-based FWHT (acceptable for dim=128).
+    Uses a vectorized full Hadamard matrix multiply instead of a Python loop,
+    making it fast on both CPU and GPU.
+    Complexity: O(n²) matmul — fast on GPU via BLAS/cuBLAS.
     """
 
     def __init__(self, dim: int, seed: int = 42):
@@ -35,21 +27,22 @@ class HadamardRotation:
         rng = torch.Generator()
         rng.manual_seed(seed)
         self.signs = torch.randint(0, 2, (dim,), generator=rng).mul_(2).sub_(1).float()
+        # Pre-build and cache normalized Hadamard matrix: H / sqrt(n)
+        H = _build_hadamard_matrix(dim).float() / math.sqrt(dim)
+        self._H = H          # forward: H
+        self._HT = H.T       # inverse: H^T = H (Hadamard is symmetric)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Apply randomized Hadamard transform.
-
-        Pipeline: sign_flips -> FWHT
-        """
+        """Apply randomized Hadamard transform: sign_flips -> H."""
         signs = self.signs.to(x.device, dtype=x.dtype)
-        x = x * signs
-        return _fwht(x, self.dim)
+        H = self._H.to(x.device, dtype=x.dtype)
+        return (x * signs) @ H.T
 
     def inverse(self, x: torch.Tensor) -> torch.Tensor:
-        """Inverse transform: FWHT -> sign_flips."""
-        x = _fwht(x, self.dim)
+        """Inverse: H^T -> sign_flips (H is symmetric so H^T = H)."""
+        H = self._HT.to(x.device, dtype=x.dtype)
         signs = self.signs.to(x.device, dtype=x.dtype)
-        return x * signs
+        return (x @ H.T) * signs
 
 
 class RandomOrthogonalRotation:

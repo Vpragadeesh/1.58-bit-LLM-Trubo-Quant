@@ -83,6 +83,10 @@ class TurboQuantLayer(CacheLayerMixin):
         Returns:
             (full_keys, full_values): [batch, heads, total_seq, head_dim]
         """
+        # Preserve input dtype and device (e.g., bfloat16 on cuda:0 or cpu)
+        target_dtype = key_states.dtype
+        compute_device = key_states.device
+
         # Transpose to TurboQuant convention: [batch, seq, heads, head_dim]
         k_t = key_states.transpose(1, 2)   # [b, s, h, d]
         v_t = value_states.transpose(1, 2)
@@ -108,14 +112,18 @@ class TurboQuantLayer(CacheLayerMixin):
         k_qjl = self.qjl.quantize_residual(k_residual)
         v_qjl = self.qjl.quantize_residual(v_residual)
 
-        # --- Store compressed entry ---
-        self._key_entries.append((k_idx, k_scales, k_qjl, k_norm))
-        self._val_entries.append((v_idx, v_scales, v_qjl, v_norm))
+        # --- Store compressed entry on CPU to preserve VRAM ---
+        self._key_entries.append((
+            k_idx.cpu(), k_scales.cpu(), k_qjl.cpu(), k_norm
+        ))
+        self._val_entries.append((
+            v_idx.cpu(), v_scales.cpu(), v_qjl.cpu(), v_norm
+        ))
         self._seq_len += key_states.shape[-2]
 
-        # --- Dequantize full cache for attention ---
-        full_keys = self._dequantize_all(self._key_entries)    # [b, s, h, d]
-        full_vals = self._dequantize_all(self._val_entries)
+        # --- Dequantize full cache for attention (on compute_device) ---
+        full_keys = self._dequantize_all(self._key_entries, compute_device).to(target_dtype)
+        full_vals = self._dequantize_all(self._val_entries, compute_device).to(target_dtype)
 
         # Transpose back to model convention: [batch, heads, seq, head_dim]
         return full_keys.transpose(1, 2), full_vals.transpose(1, 2)
@@ -143,20 +151,37 @@ class TurboQuantLayer(CacheLayerMixin):
         rotated = self.rotation.forward(flat)
         return rotated.reshape(batch, seq, heads, dim)
 
-    def _dequantize_all(self, entries: list[tuple]) -> torch.Tensor:
+    def _apply_inverse_rotation(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply inverse rotation along head_dim. x: [batch, seq, heads, dim]."""
+        batch, seq, heads, dim = x.shape
+        flat = x.reshape(-1, dim)
+        unrotated = self.rotation.inverse(flat)
+        return unrotated.reshape(batch, seq, heads, dim)
+
+    def _dequantize_all(self, entries: list[tuple], device: torch.device) -> torch.Tensor:
         """Reconstruct full cache from compressed entries.
+
+        Args:
+            entries: list of (indices, scales, qjl_codes, norm) stored on CPU.
+            device: target device to move tensors to before computation.
 
         Returns: [batch, total_seq, heads, head_dim]
         """
         chunks = []
         for idx, scales, qjl_codes, norm in entries:
+            # Move stored CPU tensors to compute device
+            idx = idx.to(device)
+            scales = scales.to(device)
+            qjl_codes = qjl_codes.to(device)
             # PolarQuant lookup + rescale
             original_shape = idx.shape[:-1] + (self.tq_config.head_dim,)
             chunk = self.polar_quant.dequantize(idx, scales, original_shape)
             # QJL residual correction
             residual = self.qjl.dequantize_residual(qjl_codes, norm)
             chunks.append(chunk + residual)
-        return torch.cat(chunks, dim=1)
+        full_rotated = torch.cat(chunks, dim=1)
+        # MUST un-rotate so queries (which are un-rotated) compute correct dot-products!
+        return self._apply_inverse_rotation(full_rotated)
 
     def crop(self, max_length: int) -> None:
         """No-op — cropping compressed storage is not supported yet."""

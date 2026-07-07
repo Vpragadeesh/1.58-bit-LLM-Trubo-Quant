@@ -44,8 +44,12 @@ def verify_ternary_weights(model: nn.Module, max_params: int = 1_000_000) -> dic
     total_params = 0
     sampled = 0
 
-    for param in model.parameters():
+    for name, param in model.named_parameters():
         if param.is_floating_point():
+            # Skip non-ternary layers
+            if "embed_tokens" in name or "norm" in name or "lm_head" in name:
+                continue
+            
             total_params += param.numel()
             if sampled < max_params:
                 flat = param.data.flatten()
