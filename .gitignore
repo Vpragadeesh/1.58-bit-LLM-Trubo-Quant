@@ -48,3 +48,7 @@ poetry.toml
 
 build/
 logs/
+
+# Compiled BitNet Sources
+BitNet/
+BitNet_src/
