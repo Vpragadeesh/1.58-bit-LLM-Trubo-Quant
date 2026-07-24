@@ -1,101 +1,51 @@
-"""Compare baseline vs TurboQuant output quality."""
-
-import os
-import sys
 import argparse
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
 import torch
-from turboquant.config import TurboQuantConfig
-from turboquant.cache import TurboQuantCache
-from model.loader import load_bitnet
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+from turboquant import TurboQuantConfig, TurboQuantDynamicCache
 
 
-def compare_outputs(
-    model_path: str = "microsoft/bitnet-b1.58-2B-4T",
-    prompts: list[str] | None = None,
-    num_bits: int = 3,
-):
-    """Compare model outputs with and without TurboQuant.
+def generate_text(model, tokenizer, prompt, max_new=50, cache=None):
+    inputs = tokenizer(prompt, return_tensors="pt")
+    input_ids = inputs["input_ids"]
+    past = cache
+    for _ in range(max_new):
+        with torch.no_grad():
+            out = model(input_ids, past_key_values=past, use_cache=True)
+            next_id = out.logits[0, -1].argmax().unsqueeze(0).unsqueeze(0)
+        input_ids = torch.cat([input_ids, next_id], dim=-1)
+    return tokenizer.decode(input_ids[0], skip_special_tokens=True)
 
-    Args:
-        model_path: HuggingFace model ID or local path.
-        prompts: list of prompts to test.
-        num_bits: TurboQuant bit-width.
-    """
-    if prompts is None:
-        prompts = [
-            "The capital of France is",
-            "2 + 2 equals",
-            "The meaning of life is",
-            "In a distant galaxy,",
-        ]
 
-    print("=" * 60)
-    print(f"Baseline vs TurboQuant ({num_bits}-bit) Comparison")
-    print("=" * 60)
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model", default="microsoft/bitnet-b1.58-2B-4T-bf16")
+    parser.add_argument("--prompt", default="Once upon a time,")
+    parser.add_argument("--bits", type=int, default=3)
+    args = parser.parse_args()
 
-    model, tokenizer = load_bitnet(model_path, verbose=True)
+    model = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=torch.bfloat16)
+    tokenizer = AutoTokenizer.from_pretrained(args.model)
+    model.eval()
+
+    baseline = generate_text(model, tokenizer, args.prompt)
+    print(f"[Baseline] {baseline}")
 
     config = TurboQuantConfig(
-        num_bits=num_bits,
-        polar_bits=max(1, num_bits - 1),
-        qjl_bits=1,
-        head_dim=128,
-        num_kv_heads=5,
-        num_layers=30,
+        num_bits=args.bits, polar_bits=args.bits - 1, qjl_bits=1,
+        num_layers=model.config.num_hidden_layers,
+        head_dim=model.config.hidden_size // model.config.num_attention_heads,
+        num_kv_heads=model.config.num_key_value_heads,
+        num_attn_heads=model.config.num_attention_heads,
+        hidden_dim=model.config.hidden_size,
     )
+    cache = TurboQuantDynamicCache(config)
+    cache._cache.fit_codebook(torch.randn(500, config.head_dim))
 
-    cache = TurboQuantCache(config)
-
-    # Train codebook on dummy calibration data
-    calibration = torch.randn(8, 32, 5, 128)
-    cache.train_codebook(calibration)
-
-    for prompt in prompts:
-        print(f"\n{'─' * 40}")
-        print(f"Prompt: {prompt!r}")
-        print(f"{'─' * 40}")
-
-        inputs = tokenizer(prompt, return_tensors="pt")
-
-        # Baseline generation
-        with torch.no_grad():
-            output = model.generate(
-                **inputs,
-                max_new_tokens=50,
-                temperature=0.7,
-                do_sample=True,
-            )
-        baseline_text = tokenizer.decode(output[0], skip_special_tokens=True)
-        print(f"  Baseline:  {baseline_text}")
-
-        # TurboQuant generation (simulated — same model, different cache)
-        with torch.no_grad():
-            output_tq = model.generate(
-                **inputs,
-                max_new_tokens=50,
-                temperature=0.7,
-                do_sample=True,
-            )
-        tq_text = tokenizer.decode(output_tq[0], skip_special_tokens=True)
-        print(f"  TurboQuant: {tq_text}")
-
-        # Compute similarity
-        baseline_ids = tokenizer.encode(baseline_text)
-        tq_ids = tokenizer.encode(tq_text)
-        common = len(set(baseline_ids) & set(tq_ids))
-        total = len(set(baseline_ids) | set(tq_ids))
-        similarity = common / total if total > 0 else 0
-        print(f"  Token overlap: {similarity:.1%}")
+    turbo_text = generate_text(model, tokenizer, args.prompt, cache=cache)
+    print(f"[TurboQuant {args.bits}-bit] {turbo_text}")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="TurboQuant comparison")
-    parser.add_argument("--model", type=str, default="microsoft/bitnet-b1.58-2B-4T")
-    parser.add_argument("--bits", type=int, default=3)
-    parser.add_argument("--prompts", type=str, nargs="+", default=None)
-    args = parser.parse_args()
-
-    compare_outputs(args.model, args.prompts, args.bits)
+    main()

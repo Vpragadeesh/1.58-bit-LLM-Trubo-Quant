@@ -1,72 +1,45 @@
-import os
-import warnings
-import logging
-
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
-
-from .convert import convert_ternary_weights, verify_ternary_weights
+from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
 
 def load_bitnet(
-    model_path: str = "microsoft/bitnet-b1.58-2B-4T",
-    device: str = "cpu",
-    dtype: torch.dtype = torch.bfloat16,
-    trust_remote_code: bool = False,
-    verbose: bool = True,
-    load_in_8bit: bool = True,  # Kept for API compatibility; not used (conflicts with BitNetQuantConfig)
-) -> tuple:
-    """Load BitNet b1.58 2B4T with correct weight conversion.
+    model_name: str = "microsoft/bitnet-b1.58-2B-4T-bf16",
+    device: str = "cuda",
+    torch_dtype: torch.dtype = torch.bfloat16,
+    cache_dir: str = None,
+):
+    config = AutoConfig.from_pretrained(
+        model_name, trust_remote_code=False, cache_dir=cache_dir
+    )
+    config._auto_map = None
 
-    Args:
-        model_path: HuggingFace model ID or local path.
-        device: device to load model onto ('cpu' recommended for <4GB VRAM).
-        dtype: data type for model weights.
-        trust_remote_code: allow loading custom model code.
-        verbose: print loading status.
-        load_in_8bit: (ignored) BitNet model uses its own BitNetQuantConfig.
+    use_auto = device.startswith("cuda") or device == "auto"
+    if use_auto and not torch.cuda.is_available():
+        use_auto = False
 
-    Returns:
-        (model, tokenizer) tuple.
-    """
-    # Suppress noisy warnings
-    logging.disable(logging.WARNING)
-    warnings.filterwarnings("ignore")
-    os.environ["TOKENIZERS_PARALLELISM"] = "false"
-
-    if verbose:
-        print(f"Loading BitNet model from {model_path}...")
-
-    # BitNet model has its own quantization config (BitNetQuantConfig).
-    # Don't pass BitsAndBytesConfig - it conflicts.
-    # Use device_map="auto" to offload layers to CPU if GPU VRAM is insufficient.
     model = AutoModelForCausalLM.from_pretrained(
-        model_path,
-        trust_remote_code=trust_remote_code,
-        dtype=dtype,
-        device_map="auto" if device == "cuda" else "cpu",
+        model_name,
+        config=config,
+        torch_dtype=torch_dtype,
+        device_map="auto" if use_auto else None,
+        offload_folder="offload" if use_auto else None,
+        cache_dir=cache_dir,
+        trust_remote_code=False,
     )
 
-    if verbose:
-        print(f"Model loaded. Converting ternary weights...")
-
-    # Manual weight conversion — from_pretrained bypasses load hooks
-    converted = convert_ternary_weights(model)
-    if verbose:
-        print(f"Converted {converted:,} parameters from uint8 to bf16 ternary.")
-
-    # Verify weights
-    stats = verify_ternary_weights(model)
-    if verbose:
-        print(f"Weight verification: {stats['total_params']:,} params, "
-              f"ternary={stats['is_ternary']}, values={stats['unique_values']}")
-
-    # Load tokenizer
     tokenizer = AutoTokenizer.from_pretrained(
-        model_path, trust_remote_code=trust_remote_code
+        model_name, trust_remote_code=False, cache_dir=cache_dir
     )
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    # BPE tokenizers must not clean up spaces around punctuation — this is the
+    # correct setting and suppresses the noisy warning on every decode call.
+    tokenizer.clean_up_tokenization_spaces = False
 
-    if verbose:
-        print(f"Tokenizer loaded (vocab_size={tokenizer.vocab_size})")
-
+    model.eval()
     return model, tokenizer
+
+
+def get_model_device(model):
+    """Return the device of the model's first parameter."""
+    return next(model.parameters()).device

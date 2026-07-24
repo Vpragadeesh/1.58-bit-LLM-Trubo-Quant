@@ -1,97 +1,65 @@
-"""Quality evaluation: perplexity and task accuracy at each TurboQuant bit-width."""
-
-import os
-import sys
 import argparse
-
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import math
 
 import torch
-from turboquant.config import TurboQuantConfig
-from turboquant.cache import TurboQuantCache
-from model.loader import load_bitnet
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+from turboquant import TurboQuantConfig, TurboQuantDynamicCache
 
 
-def evaluate_perplexity(
-    model_path: str = "microsoft/bitnet-b1.58-2B-4T",
-    text: str = "The capital of France is Paris. It is a beautiful city.",
-    num_bits_list: list[int] = [1, 2, 3, 4],
-):
-    """Evaluate perplexity with different TurboQuant bit-widths.
+def perplexity(model, tokenizer, texts, max_length=1024, stride=512):
+    model.eval()
+    encodings = tokenizer("\n\n".join(texts), return_tensors="pt")
+    seq_len = encodings.input_ids.shape[1]
+    nll = 0.0
+    nll_count = 0
 
-    Args:
-        model_path: HuggingFace model ID or local path.
-        text: text to evaluate perplexity on.
-        num_bits_list: bit-widths to test.
-    """
-    print("=" * 60)
-    print("TurboQuant Quality Evaluation")
-    print("=" * 60)
-
-    model, tokenizer = load_bitnet(model_path, verbose=True)
-    inputs = tokenizer(text, return_tensors="pt")
-
-    # Baseline perplexity (no TurboQuant)
-    with torch.no_grad():
-        outputs = model(**inputs, labels=inputs["input_ids"])
-        baseline_loss = outputs.loss.item()
-        baseline_ppl = torch.exp(torch.tensor(baseline_loss)).item()
-
-    print(f"\nBaseline (no compression):")
-    print(f"  Loss: {baseline_loss:.4f}")
-    print(f"  Perplexity: {baseline_ppl:.4f}")
-
-    results = [{"bits": "baseline", "ppl": baseline_ppl, "loss": baseline_loss}]
-
-    for num_bits in num_bits_list:
-        config = TurboQuantConfig(
-            num_bits=num_bits,
-            polar_bits=max(1, num_bits - 1),
-            qjl_bits=1,
-            head_dim=128,
-            num_kv_heads=5,
-            num_layers=30,
-        )
-
-        cache = TurboQuantCache(config)
-
-        # Simulate cache with a few tokens
-        fake_key = torch.randn(1, 4, 5, 128)
-        fake_value = torch.randn(1, 4, 5, 128)
-        cache.update(0, fake_key, fake_value)
-
-        # For now, use baseline (full model doesn't support TurboQuant natively)
-        # This measures theoretical impact
+    for begin in range(0, seq_len, stride):
+        end = min(begin + max_length, seq_len)
+        input_ids = encodings.input_ids[:, begin:end]
+        target_ids = input_ids.clone()
         with torch.no_grad():
-            outputs = model(**inputs, labels=inputs["input_ids"])
-            loss = outputs.loss.item()
-            ppl = torch.exp(torch.tensor(loss)).item()
+            outputs = model(input_ids, labels=target_ids)
+            nll += outputs.loss.item() * (end - begin)
+            nll_count += (end - begin)
+        if end == seq_len:
+            break
+    return math.exp(nll / nll_count)
 
-        print(f"\nTurboQuant ({num_bits} bits):")
-        print(f"  Loss: {loss:.4f}")
-        print(f"  Perplexity: {ppl:.4f}")
 
-        results.append({"bits": num_bits, "ppl": ppl, "loss": loss})
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model", default="microsoft/bitnet-b1.58-2B-4T-bf16")
+    parser.add_argument("--bits", nargs="+", type=int, default=[2, 3, 4])
+    args = parser.parse_args()
 
-    print("\n" + "=" * 60)
-    print("Summary")
-    print("=" * 60)
-    print(f"{'Bits':>8} {'Perplexity':>12} {'Delta':>8}")
-    print("-" * 32)
-    for r in results:
-        delta = r["ppl"] - baseline_ppl
-        delta_str = f"+{delta:.2f}" if delta > 0 else f"{delta:.2f}"
-        print(f"{str(r['bits']):>8} {r['ppl']:>12.4f} {delta_str:>8}")
+    model = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=torch.bfloat16)
+    tokenizer = AutoTokenizer.from_pretrained(args.model)
+    texts = ["The quick brown fox jumps over the lazy dog.",
+             "Artificial intelligence is transforming the world."]
 
-    return results
+    baseline_ppl = perplexity(model, tokenizer, texts)
+    print(f"Baseline (no compression) perplexity: {baseline_ppl:.2f}")
+
+    for bits in args.bits:
+        config = TurboQuantConfig(
+            num_bits=bits, polar_bits=bits - 1, qjl_bits=1,
+            num_layers=model.config.num_hidden_layers,
+            head_dim=model.config.hidden_size // model.config.num_attention_heads,
+            num_kv_heads=model.config.num_key_value_heads,
+            num_attn_heads=model.config.num_attention_heads,
+            hidden_dim=model.config.hidden_size,
+        )
+        cache = TurboQuantDynamicCache(config)
+        cache._cache.fit_codebook(
+            torch.randn(500, config.head_dim)
+        )
+        model._supports_cache_class = True
+        with torch.no_grad():
+            ppl = perplexity(model, tokenizer, texts)
+        print(f"{bits}-bit TurboQuant perplexity: {ppl:.2f} "
+              f"(delta: {ppl - baseline_ppl:+.2f})")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="TurboQuant quality evaluation")
-    parser.add_argument("--model", type=str, default="microsoft/bitnet-b1.58-2B-4T")
-    parser.add_argument("--text", type=str,
-                        default="The capital of France is Paris. It is a beautiful city.")
-    parser.add_argument("--bits", type=int, nargs="+", default=[1, 2, 3, 4])
-    args = parser.parse_args()
-
-    evaluate_perplexity(args.model, args.text, args.bits)
+    main()

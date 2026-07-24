@@ -1,77 +1,72 @@
-import math
 import torch
 
 
-def _build_hadamard_matrix(n: int) -> torch.Tensor:
-    """Build the full [n, n] Hadamard matrix recursively."""
-    if n == 1:
-        return torch.ones(1, 1)
-    h_half = _build_hadamard_matrix(n // 2)
-    top = torch.cat([h_half, h_half], dim=1)
-    bot = torch.cat([h_half, -h_half], dim=1)
-    return torch.cat([top, bot], dim=0)
+def _hadamard_matrix(n, dtype=torch.float32, device="cpu"):
+    i = torch.arange(n, device=device, dtype=torch.long).unsqueeze(1)
+    j = torch.arange(n, device=device, dtype=torch.long).unsqueeze(0)
+    val = i & j
+    popcount = torch.zeros_like(val)
+    while val.any():
+        popcount += val & 1
+        val >>= 1
+    parity = popcount & 1
+    return torch.where(parity == 0, 1.0, -1.0).to(dtype=dtype)
 
 
-class HadamardRotation:
-    """Randomized Hadamard rotation for spreading outliers before quantization.
-
-    Uses a vectorized full Hadamard matrix multiply instead of a Python loop,
-    making it fast on both CPU and GPU.
-    Complexity: O(n²) matmul — fast on GPU via BLAS/cuBLAS.
-    """
-
-    def __init__(self, dim: int, seed: int = 42):
-        if dim & (dim - 1) != 0:
-            raise ValueError(f"dim must be a power of 2, got {dim}")
-        self.dim = dim
-        rng = torch.Generator()
-        rng.manual_seed(seed)
-        self.signs = torch.randint(0, 2, (dim,), generator=rng).mul_(2).sub_(1).float()
-        # Pre-build and cache normalized Hadamard matrix: H / sqrt(n)
-        H = _build_hadamard_matrix(dim).float() / math.sqrt(dim)
-        self._H = H          # forward: H
-        self._HT = H.T       # inverse: H^T = H (Hadamard is symmetric)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Apply randomized Hadamard transform: sign_flips -> H."""
-        signs = self.signs.to(x.device, dtype=x.dtype)
-        H = self._H.to(x.device, dtype=x.dtype)
-        return (x * signs) @ H.T
-
-    def inverse(self, x: torch.Tensor) -> torch.Tensor:
-        """Inverse: H^T -> sign_flips (H is symmetric so H^T = H)."""
-        H = self._HT.to(x.device, dtype=x.dtype)
-        signs = self.signs.to(x.device, dtype=x.dtype)
-        return (x @ H.T) * signs
+def _next_power_of_two(n):
+    return 1 << (n - 1).bit_length()
 
 
-class RandomOrthogonalRotation:
-    """Random orthogonal rotation using QR decomposition.
-
-    Slower than Hadamard but works for non-power-of-2 dims.
-    """
-
-    def __init__(self, dim: int, seed: int = 42):
-        rng = torch.Generator()
-        rng.manual_seed(seed)
-        mat = torch.randn(dim, dim, generator=rng)
-        q, _ = torch.linalg.qr(mat)
-        self.registered_mat = q
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        mat = self.registered_mat.to(x.device, dtype=x.dtype)
-        return x @ mat.T
-
-    def inverse(self, x: torch.Tensor) -> torch.Tensor:
-        mat = self.registered_mat.to(x.device, dtype=x.dtype)
-        return x @ mat
+def create_hadamard_rotation(dim, seed=None):
+    if seed is not None:
+        torch.manual_seed(seed)
+    n = _next_power_of_two(dim)
+    had = _hadamard_matrix(n) / (n ** 0.5)
+    sign_flips = (torch.randint(0, 2, (dim,), dtype=torch.float32) * 2 - 1)
+    return {"hadamard": had, "sign_flips": sign_flips, "dim": dim, "n": n}
 
 
-def create_rotation(dim: int, rotation_type: str, seed: int = 42):
-    """Factory function to create the appropriate rotation module."""
-    if rotation_type == "hadamard":
-        return HadamardRotation(dim, seed)
-    elif rotation_type == "random_orthogonal":
-        return RandomOrthogonalRotation(dim, seed)
-    else:
-        raise ValueError(f"Unknown rotation_type: {rotation_type}")
+def create_random_orthogonal_rotation(dim, seed=None):
+    if seed is not None:
+        torch.manual_seed(seed)
+    g = torch.randn(dim, dim)
+    q, r = torch.linalg.qr(g)
+    return {"matrix": q, "dim": dim}
+
+
+def _ensure_dtype(t: torch.Tensor, ref: torch.Tensor):
+    return t.to(device=ref.device, dtype=ref.dtype)
+
+
+def apply_rotation(x, rot):
+    orig_shape = x.shape
+    flat = x.reshape(-1, orig_shape[-1])
+    if "hadamard" in rot:
+        n, dim = rot["n"], rot["dim"]
+        flat = flat * _ensure_dtype(rot["sign_flips"], flat)
+        if n == dim:
+            flat = flat @ _ensure_dtype(rot["hadamard"], flat)
+        else:
+            pad = flat.new_zeros(flat.shape[0], n - dim)
+            flat = torch.cat([flat, pad], dim=-1) @ _ensure_dtype(rot["hadamard"], flat)
+            flat = flat[:, :dim]
+    elif "matrix" in rot:
+        flat = flat @ _ensure_dtype(rot["matrix"], flat)
+    return flat.reshape(orig_shape)
+
+
+def inverse_rotation(x, rot):
+    orig_shape = x.shape
+    flat = x.reshape(-1, orig_shape[-1])
+    if "hadamard" in rot:
+        n, dim = rot["n"], rot["dim"]
+        if n == dim:
+            flat = flat @ _ensure_dtype(rot["hadamard"].T, flat)
+        else:
+            pad = flat.new_zeros(flat.shape[0], n - dim)
+            flat = torch.cat([flat, pad], dim=-1) @ _ensure_dtype(rot["hadamard"].T, flat)
+            flat = flat[:, :dim]
+        flat = flat * _ensure_dtype(rot["sign_flips"], flat)
+    elif "matrix" in rot:
+        flat = flat @ _ensure_dtype(rot["matrix"].T, flat)
+    return flat.reshape(orig_shape)

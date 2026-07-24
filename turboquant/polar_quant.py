@@ -1,100 +1,71 @@
-import math
 import torch
-import torch.nn as nn
 
 from .codebook import CodebookLearner
 
 
+def _per_row_quantize(tensor: torch.Tensor, num_bits: int):
+    """Quantize each row independently so every head uses the full dynamic range."""
+    min_val = tensor.min(dim=-1, keepdim=True)[0]   # [N, 1]
+    max_val = tensor.max(dim=-1, keepdim=True)[0]   # [N, 1]
+    levels = 2 ** num_bits
+    rng = (max_val - min_val).clamp(min=1e-8)
+    q = ((tensor - min_val) / rng * (levels - 1)).round().clamp(0, levels - 1).long()
+    return q, min_val, max_val
+
+
+def _per_row_dequantize(q: torch.Tensor, min_val: torch.Tensor, max_val: torch.Tensor, num_bits: int):
+    levels = 2 ** num_bits
+    rng = max_val - min_val
+    return q.to(min_val.dtype) / (levels - 1) * rng + min_val
+
+
 class PolarQuantizer:
-    """PolarQuant: compress KV cache magnitudes using polar coordinate codebooks.
-
-    Pipeline:
-        1. Split vectors into groups along the feature dimension.
-        2. Compute per-group L2 norms as scale factors.
-        3. Normalize each group, then find nearest codebook entry.
-        4. Store: codebook indices + scale factors.
-
-    Storage: polar_bits per element + 16-bit scale per group.
-    """
-
-    def __init__(self, num_bits: int, group_size: int, codebook_size: int, head_dim: int):
-        self.num_bits = num_bits
+    def __init__(self, group_size: int, polar_bits: int, codebook_size: int):
         self.group_size = group_size
+        self.polar_bits = polar_bits
         self.codebook_size = codebook_size
-        self.head_dim = head_dim
-        self.num_groups = head_dim // group_size
+        self.codebook_learner = CodebookLearner(codebook_size)
 
-        self.learner = CodebookLearner()
-        self._codebook_trained = False
+    def fit_codebook(self, data: torch.Tensor):
+        orig_shape = data.shape
+        flat = data.reshape(-1, orig_shape[-1])
+        n_groups = flat.shape[-1] // self.group_size
+        groups = flat.reshape(-1, n_groups, self.group_size)
+        norms = groups.norm(dim=-1, keepdim=True)
+        norms = torch.where(norms > 1e-8, norms, torch.ones_like(norms))
+        norms = norms.to(groups.dtype)
+        normalized = groups / norms
+        self.codebook_learner.fit(normalized.reshape(-1, self.group_size))
+        return self
 
-    def train_codebook(self, calibration_data: torch.Tensor, num_iters: int = 100):
-        """Learn codebook from calibration data.
+    def encode(self, x: torch.Tensor, return_scales: bool = True):
+        orig_shape = x.shape
+        flat = x.reshape(-1, orig_shape[-1])
+        n_groups = flat.shape[-1] // self.group_size
+        groups = flat.reshape(-1, n_groups, self.group_size)
+        norms = groups.norm(dim=-1, keepdim=True)
+        norms = torch.where(norms > 1e-8, norms, torch.ones_like(norms))
+        norms = norms.to(groups.dtype)
+        normalized = groups / norms
+        codebook_indices = self.codebook_learner.encode(normalized.reshape(-1, self.group_size))
+        codebook_indices = codebook_indices.reshape(*groups.shape[:-1])
+        if return_scales:
+            # Per-row quantization: each (batch*head*seq) row gets its own min/max
+            # so every head's scale range is fully utilized across the 256 levels.
+            scale_indices, scale_min, scale_max = _per_row_quantize(norms.squeeze(-1), self.polar_bits)
+            return codebook_indices, scale_indices, scale_min, scale_max, orig_shape
+        return codebook_indices, norms.squeeze(-1), orig_shape
 
-        Args:
-            calibration_data: [batch, seq, heads, dim]
-            num_iters: k-means iterations.
-        """
-        # Reshape to [*, group_size] — learn codebook on group vectors
-        batch, seq, heads, dim = calibration_data.shape
-        grouped = calibration_data.reshape(-1, self.group_size)
+    def decode(self, codebook_indices, scales):
+        if len(scales) == 3:
+            scale_indices, scale_min, scale_max = scales
+            scales = _per_row_dequantize(scale_indices, scale_min, scale_max, self.polar_bits)
+        centroids = self.codebook_learner.decode(codebook_indices.reshape(-1))
+        groups = centroids.reshape(*codebook_indices.shape, self.group_size)
+        scales = scales.to(centroids.dtype)
+        result = groups * scales.unsqueeze(-1)
+        return result.reshape(*codebook_indices.shape[:-1], -1)
 
-        # Normalize vectors before learning codebook
-        norms = grouped.norm(dim=-1, keepdim=True)
-        grouped = grouped / norms.clamp(min=1e-6)
-
-        # Subsample if too large
-        max_samples = 10000
-        if grouped.shape[0] > max_samples:
-            idx = torch.randperm(grouped.shape[0])[:max_samples]
-            grouped = grouped[idx]
-
-        self.learner.learn_codebook(grouped, self.codebook_size, num_iters)
-        self._codebook_trained = True
-
-    def quantize(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Quantize rotated KV vectors.
-
-        Args:
-            x: [batch, seq, heads, dim] — after rotation.
-
-        Returns:
-            indices: [batch, seq, heads, num_groups] int64 codebook indices.
-            scales: [batch, seq, heads, num_groups] float32 per-group L2 norms.
-        """
-        if not self._codebook_trained:
-            self.train_codebook(x)
-
-        batch, seq, heads, dim = x.shape
-        # Reshape to [batch, seq, heads, num_groups, group_size]
-        grouped = x.reshape(batch, seq, heads, self.num_groups, self.group_size)
-
-        # Compute per-group L2 norms as scales
-        scales = grouped.norm(dim=-1)  # [batch, seq, heads, num_groups]
-
-        # Normalize before quantizing
-        normalized_grouped = grouped / scales.unsqueeze(-1).clamp(min=1e-6)
-
-        # Quantize: find nearest codebook entry per group (on normalized vectors)
-        flat_grouped = normalized_grouped.reshape(-1, self.group_size)
-        indices = self.learner.quantize(flat_grouped)
-        indices = indices.reshape(batch, seq, heads, self.num_groups)
-
-        return indices, scales
-
-    def dequantize(self, indices: torch.Tensor, scales: torch.Tensor, shape: tuple) -> torch.Tensor:
-        """Reconstruct approximate vectors from codebook lookup + scale.
-
-        Args:
-            indices: [batch, seq, heads, num_groups]
-            scales: [batch, seq, heads, num_groups]
-            shape: original shape (batch, seq, heads, dim)
-
-        Returns:
-            dequantized: [batch, seq, heads, dim]
-        """
-        # Look up codebook entries — each is [group_size]
-        codebook_vecs = self.learner.dequantize(indices)  # [..., num_groups, group_size]
-        # Rescale
-        dequantized = codebook_vecs * scales.unsqueeze(-1)
-        # Reshape to original dims
-        return dequantized.reshape(shape)
+    def to(self, device):
+        self.codebook_learner.to(device)
+        return self

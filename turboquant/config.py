@@ -1,53 +1,43 @@
 from dataclasses import dataclass
+from typing import Literal
+
+
+def _next_power_of_two(n: int) -> int:
+    return 1 << (n - 1).bit_length()
 
 
 @dataclass
 class TurboQuantConfig:
-    """Configuration for TurboQuant KV cache compression."""
-
-    num_bits: int = 3
-    """Total bits per KV element (1-4). Composed of polar_bits + qjl_bits."""
-
-    polar_bits: int = 2
-    """Bits allocated to PolarQuant magnitude compression."""
-
-    qjl_bits: int = 1
-    """Bits allocated to QJL error correction (always 1)."""
-
-    rotation_type: str = "hadamard"
-    """Type of rotation: 'hadamard' (fast) or 'random_orthogonal'."""
-
-    rotation_seed: int = 42
-    """Random seed for reproducible rotations."""
-
-    group_size: int = 4
-    """Number of elements per quantization group for scale factors."""
-
-    codebook_size: int = 256
-    """Number of entries in the PolarQuant codebook (2^polar_bits)."""
-
+    num_bits: int = 8
+    polar_bits: int = 8      # 256 scale levels — nearly continuous scale
+    qjl_bits: int = 4        # 4*(128//4)=128 sign projections for residual
+    rotation_type: Literal["hadamard", "random_orthogonal"] = "hadamard"
+    group_size: int = 4      # S^3 is coverable with 1024 centroids; S^15 is NOT
+    codebook_size: int = 1024  # 4× denser coverage of S^3 vs original 256
     num_layers: int = 30
-    """Number of transformer layers in BitNet b1.58 2B4T."""
-
     head_dim: int = 128
-    """Dimension per attention head (2560 hidden / 20 heads)."""
-
     num_kv_heads: int = 5
-    """Number of KV heads (GQA)."""
-
     num_attn_heads: int = 20
-    """Number of attention heads."""
-
     hidden_dim: int = 2560
-    """Model hidden dimension."""
 
-    def __post_init__(self):
-        if self.num_bits < 1 or self.num_bits > 4:
-            raise ValueError(f"num_bits must be between 1 and 4, got {self.num_bits}")
-        if self.polar_bits + self.qjl_bits != self.num_bits:
-            raise ValueError(
-                f"polar_bits ({self.polar_bits}) + qjl_bits ({self.qjl_bits}) "
-                f"must equal num_bits ({self.num_bits})"
-            )
-        if self.group_size < 1:
-            raise ValueError(f"group_size must be positive, got {self.group_size}")
+    @property
+    def rotation_dim(self) -> int:
+        """head_dim rounded up to the next power of 2.
+
+        Using this for the Hadamard matrix ensures the n==dim branch in
+        rotation.py is always taken, avoiding the broken zero-padding inverse.
+        """
+        return _next_power_of_two(self.head_dim)
+
+    @property
+    def total_bits(self) -> int:
+        return self.polar_bits + self.qjl_bits
+
+    def verify(self):
+        assert self.polar_bits + self.qjl_bits <= self.num_bits, (
+            f"polar_bits ({self.polar_bits}) + qjl_bits ({self.qjl_bits}) "
+            f"exceeds num_bits ({self.num_bits})"
+        )
+        assert self.rotation_type in ("hadamard", "random_orthogonal")
+        assert self.group_size >= 1
+        assert self.codebook_size >= 1

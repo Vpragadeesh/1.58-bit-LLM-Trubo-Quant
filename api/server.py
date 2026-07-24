@@ -1,101 +1,74 @@
+import argparse
 import os
-import sys
 
-# Add project root to path
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import torch
+import uvicorn
+from fastapi import FastAPI
 
-from fastapi import FastAPI, HTTPException
+from api.schemas import GenerateRequest, GenerateResponse, HealthResponse
 from inference.pipeline import TurboQuantPipeline
-from turboquant.config import TurboQuantConfig
-from .schemas import (
-    GenerateRequest,
-    GenerateResponse,
-    HealthResponse,
-    MemoryStatsResponse,
-)
+from model.loader import load_bitnet
+from turboquant import TurboQuantConfig
 
-app = FastAPI(
-    title="TurboQuant BitNet API",
-    description="Production API for TurboQuant KV cache compression with BitNet b1.58",
-    version="1.0.0",
-)
-
-# Global pipeline instance (initialized on startup)
-pipeline: TurboQuantPipeline | None = None
+app = FastAPI(title="TurboQuant API")
+pipeline = None
 
 
-@app.on_event("startup")
-async def startup_event():
-    """Load model and initialize pipeline on server startup."""
-    global pipeline
-
-    model_path = os.environ.get("MODEL_PATH", "microsoft/bitnet-b1.58-2B-4T")
-    device = os.environ.get("DEVICE", "cpu")
-    bits = int(os.environ.get("TURBOQUANT_BITS", "3"))
-
-    config = TurboQuantConfig(num_bits=bits)
-    pipeline = TurboQuantPipeline(
-        model_path=model_path,
-        turboquant_config=config,
-        device=device,
-        verbose=True,
+def get_config():
+    return TurboQuantConfig(
+        num_bits=int(os.getenv("TURBOQUANT_NUM_BITS", "3")),
+        polar_bits=int(os.getenv("TURBOQUANT_POLAR_BITS", "2")),
+        qjl_bits=int(os.getenv("TURBOQUANT_QJL_BITS", "1")),
+        group_size=int(os.getenv("TURBOQUANT_GROUP_SIZE", "4")),
+        codebook_size=int(os.getenv("TURBOQUANT_CODEBOOK_SIZE", "256")),
+        rotation_type=os.getenv("TURBOQUANT_ROTATION_TYPE", "hadamard"),
     )
 
 
+@app.on_event("startup")
+def startup():
+    global pipeline
+    model_name = os.getenv("MODEL_PATH", "microsoft/bitnet-b1.58-2B-4T-bf16")
+    device = os.getenv("DEVICE", "cuda" if torch.cuda.is_available() else "cpu")
+    config = get_config()
+    model, tokenizer = load_bitnet(model_name, device=device)
+    pipeline = TurboQuantPipeline(model, tokenizer, config, device=device)
+    pipeline.fit_codebook()
+
+
 @app.get("/health", response_model=HealthResponse)
-async def health():
-    """Check server and model status."""
+def health():
     return HealthResponse(
-        status="ok",
-        model_loaded=pipeline is not None,
-        turboquant_enabled=pipeline is not None,
-        model_path=os.environ.get("MODEL_PATH"),
+        model=os.getenv("MODEL_PATH", ""),
+        device=os.getenv("DEVICE", "cpu"),
     )
 
 
 @app.post("/generate", response_model=GenerateResponse)
-async def generate(req: GenerateRequest):
-    """Generate text with TurboQuant KV cache compression."""
-    if pipeline is None:
-        raise HTTPException(status_code=503, detail="Model not loaded yet")
-
-    try:
-        result = pipeline.generate(
-            prompt=req.prompt,
-            max_new_tokens=req.max_new_tokens,
-            temperature=req.temperature,
-            top_k=req.top_k,
-            top_p=req.top_p,
-        )
-        return GenerateResponse(**result)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+def generate(req: GenerateRequest):
+    text = pipeline.generate(
+        prompt=req.prompt,
+        max_new_tokens=req.max_new_tokens,
+        temperature=req.temperature,
+        top_k=req.top_k,
+        top_p=req.top_p,
+    )
+    return GenerateResponse(text=text, tokens_generated=req.max_new_tokens)
 
 
-@app.get("/memory-stats", response_model=MemoryStatsResponse)
-async def memory_stats():
-    """Get current memory usage statistics."""
-    if pipeline is None:
-        raise HTTPException(status_code=503, detail="Model not loaded yet")
-
-    stats = pipeline.get_memory_stats()
-    return MemoryStatsResponse(**stats)
-
-
-@app.post("/cache/clear")
-async def clear_cache():
-    """Clear the TurboQuant KV cache."""
-    if pipeline is None:
-        raise HTTPException(status_code=503, detail="Model not loaded yet")
-
-    pipeline.tq_cache.clear()
-    return {"status": "cache cleared"}
+def main():
+    parser = argparse.ArgumentParser(description="TurboQuant API Server")
+    parser.add_argument("--host", default=os.getenv("HOST", "0.0.0.0"))
+    parser.add_argument("--port", type=int, default=int(os.getenv("PORT", "8000")))
+    parser.add_argument("--model", default=os.getenv("MODEL_PATH", ""))
+    parser.add_argument("--device", default=os.getenv("DEVICE", ""))
+    args = parser.parse_args()
+    if args.model:
+        os.environ["MODEL_PATH"] = args.model
+    if args.device:
+        os.environ["DEVICE"] = args.device
+    uvicorn.run(app, host=args.host, port=args.port)
 
 
 if __name__ == "__main__":
-    import uvicorn
-
-    host = os.environ.get("HOST", "0.0.0.0")
-    port = int(os.environ.get("PORT", "8000"))
-
-    uvicorn.run(app, host=host, port=port)
+    main()

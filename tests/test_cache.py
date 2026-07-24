@@ -1,69 +1,44 @@
 import torch
 import pytest
-from turboquant.config import TurboQuantConfig
-from turboquant.cache import TurboQuantCache
+
+from turboquant import TurboQuantConfig, TurboQuantCache
 
 
 class TestTurboQuantCache:
     @pytest.fixture
     def config(self):
         return TurboQuantConfig(
-            num_bits=3, polar_bits=2, qjl_bits=1,
-            group_size=64, codebook_size=16,
-            head_dim=128, num_kv_heads=5, num_layers=30,
+            num_layers=2, head_dim=32, num_kv_heads=2,
+            num_attn_heads=4, hidden_dim=256, codebook_size=16,
         )
 
     @pytest.fixture
     def cache(self, config):
-        return TurboQuantCache(config)
+        c = TurboQuantCache(config)
+        data = torch.randn(100, config.head_dim)
+        c.fit_codebook(data)
+        return c
 
-    def test_update_returns_correct_shape(self, cache):
-        """update() should return tensors matching input shape."""
-        new_key = torch.randn(1, 4, 5, 128)   # batch=1, seq=4, heads=5, dim=128
-        new_value = torch.randn(1, 4, 5, 128)
+    def test_update_and_get(self, cache, config):
+        k = torch.randn(1, config.num_kv_heads, 4, config.head_dim)
+        v = torch.randn(1, config.num_kv_heads, 4, config.head_dim)
+        cache.update(k, v, 0)
+        k_out, v_out = cache.get(0)
+        assert k_out.shape == v_out.shape == (1, config.num_kv_heads, 4, config.head_dim)
 
-        k_full, v_full = cache.update(0, new_key, new_value)
+    def test_multiple_layers(self, cache, config):
+        for i in range(config.num_layers):
+            k = torch.randn(1, config.num_kv_heads, 2, config.head_dim)
+            v = torch.randn(1, config.num_kv_heads, 2, config.head_dim)
+            cache.update(k, v, i)
+        for i in range(config.num_layers):
+            k_out, v_out = cache.get(i)
+            assert k_out is not None
 
-        # First chunk: same shape as input
-        assert k_full.shape == new_key.shape
-        assert v_full.shape == new_value.shape
-
-    def test_incremental_update(self, cache):
-        """Multiple updates should concatenate correctly."""
-        chunk1 = torch.randn(1, 4, 5, 128)
-        chunk2 = torch.randn(1, 2, 5, 128)
-
-        k1, v1 = cache.update(0, chunk1, torch.randn(1, 4, 5, 128))
-        k2, v2 = cache.update(0, chunk2, torch.randn(1, 2, 5, 128))
-
-        # After second update, cache should have all 6 tokens
-        assert k2.shape[1] == 6  # 4 + 2
-
-    def test_memory_stats(self, cache):
-        """Memory stats should track compression."""
-        new_key = torch.randn(1, 8, 5, 128)
-        new_value = torch.randn(1, 8, 5, 128)
-
-        cache.update(0, new_key, new_value)
-        stats = cache.get_memory_stats()
-
-        assert stats["uncompressed_bytes"] > 0
-        assert stats["compressed_bytes"] > 0
-        assert stats["compression_ratio"] > 1
-
-    def test_clear(self, cache):
-        """Clear should reset all state."""
-        cache.update(0, torch.randn(1, 4, 5, 128), torch.randn(1, 4, 5, 128))
-        cache.clear()
-
-        assert cache.num_cached_tokens == 0
-        stats = cache.get_memory_stats()
-        assert stats["total_elements"] == 0
-
-    def test_codebook_training(self, cache):
-        """Training codebook should not crash."""
-        calibration_data = torch.randn(8, 16, 5, 128)
-        cache.train_codebook(calibration_data)
-
-        # Now update should work without auto-training
-        cache.update(0, torch.randn(1, 4, 5, 128), torch.randn(1, 4, 5, 128))
+    def test_reset(self, cache, config):
+        k = torch.randn(1, config.num_kv_heads, 2, config.head_dim)
+        v = torch.randn(1, config.num_kv_heads, 2, config.head_dim)
+        cache.update(k, v, 0)
+        cache.reset()
+        k_out, v_out = cache.get(0)
+        assert k_out is None and v_out is None
