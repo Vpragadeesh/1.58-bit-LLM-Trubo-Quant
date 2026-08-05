@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ternary-bonsai-turboquant"
+version = "0.1.0"
+description = "Hugging Face inference runtime skeleton for Native Ternary Bonsai with TurboQuant KV cache"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+  "torch>=2.6",
+  "transformers>=5.0",
+  "accelerate>=1.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+flash = ["flash-attn>=2.6.0; platform_system != 'Windows'"]
+
+[project.scripts]
+tbq = "ternary_bonsai_turboquant.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
