@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 from pathlib import Path
 
 from ternary_bonsai_turboquant.runtime import TurboQuantRuntime, TurboQuantRuntimeConfig
@@ -18,7 +19,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Interactive chat with TurboQuant runtime")
     p.add_argument("--model", required=True, help="Model name or path")
     p.add_argument("--max-new-tokens", type=int, default=512)
-    p.add_argument("--temperature", type=float, default=0.7)
+    p.add_argument("--temperature", type=float, default=0.5)
     p.add_argument("--top-p", type=float, default=0.9)
     p.add_argument("--device", default="auto")
     p.add_argument("--dtype", default="auto")
@@ -34,7 +35,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--local-files-only", action="store_true")
     p.add_argument("--no-turboquant-cache", action="store_true",
                    help="Disable TurboQuant KV cache (use FP16)")
+    p.add_argument("--verbose", action="store_true",
+                   help="Print generation and memory stats after each turn")
     p.add_argument("--system-prompt", default=None, help="Optional system prompt")
+    p.add_argument("--prompt-file", default=None, help="File to read the prompt from (runs non-interactively)")
     return p
 
 
@@ -68,6 +72,65 @@ def main() -> int:
     if args.system_prompt:
         history.append({"role": "system", "content": args.system_prompt})
 
+    # Non-interactive mode if prompt file is provided
+    if args.prompt_file:
+        try:
+            with open(args.prompt_file, "r") as f:
+                user_input = f.read().strip()
+            print(f"Loaded prompt from {args.prompt_file} ({len(user_input)} characters)\n")
+            history.append({"role": "user", "content": user_input})
+
+            prompt = runtime.loaded_model.tokenizer.apply_chat_template(
+                history, tokenize=False, add_generation_prompt=True
+            )
+            prompt_tokens = len(runtime.loaded_model.tokenizer.encode(prompt))
+            print("Assistant: ", end="", flush=True)
+            full_response = ""
+            start_time = time.perf_counter()
+            first_token_time = None
+
+            for chunk in runtime.stream_text(
+                prompt,
+                max_new_tokens=args.max_new_tokens,
+                temperature=args.temperature,
+                top_p=args.top_p,
+                use_turboquant_cache=not args.no_turboquant_cache,
+            ):
+                if first_token_time is None and chunk:
+                    first_token_time = time.perf_counter()
+                print(chunk, end="", flush=True)
+                full_response += chunk
+
+            end_time = time.perf_counter()
+            print("\n")
+
+            if args.verbose:
+                eval_tokens = len(runtime.loaded_model.tokenizer.encode(full_response))
+                total_duration = end_time - start_time
+                if first_token_time is not None:
+                    prompt_eval_duration = first_token_time - start_time
+                    eval_duration = end_time - first_token_time
+                else:
+                    prompt_eval_duration = total_duration
+                    eval_duration = 0.0
+                prompt_eval_rate = prompt_tokens / prompt_eval_duration if prompt_eval_duration > 0 else 0
+                eval_rate = eval_tokens / eval_duration if eval_duration > 0 else 0
+                print(f"total duration:       {total_duration * 1000:.2f}ms")
+                print(f"prompt eval count:    {prompt_tokens} token(s)")
+                print(f"prompt eval duration: {prompt_eval_duration * 1000:.2f}ms")
+                print(f"prompt eval rate:     {prompt_eval_rate:.2f} tokens/s")
+                print(f"eval count:           {eval_tokens} token(s)")
+                print(f"eval duration:        {eval_duration * 1000:.2f}ms")
+                print(f"eval rate:            {eval_rate:.2f} tokens/s")
+                if runtime.last_cache is not None:
+                    stats = runtime.last_cache.memory_stats()
+                    print(f"KV Cache Size:        {stats.total_bytes / (1024*1024):.2f} MB")
+                    print(f"Compression Ratio:    {stats.compression_ratio:.2f}x\n")
+            return 0
+        except Exception as e:
+            print(f"Error reading prompt file: {e}")
+            return 1
+
     try:
         while True:
             try:
@@ -88,8 +151,13 @@ def main() -> int:
                 history, tokenize=False, add_generation_prompt=True
             )
 
+            prompt_tokens = len(runtime.loaded_model.tokenizer.encode(prompt))
+
             print("Assistant: ", end="", flush=True)
             full_response = ""
+            start_time = time.perf_counter()
+            first_token_time = None
+
             for chunk in runtime.stream_text(
                 prompt,
                 max_new_tokens=args.max_new_tokens,
@@ -97,9 +165,40 @@ def main() -> int:
                 top_p=args.top_p,
                 use_turboquant_cache=not args.no_turboquant_cache,
             ):
+                if first_token_time is None and chunk:
+                    first_token_time = time.perf_counter()
                 print(chunk, end="", flush=True)
                 full_response += chunk
+
+            end_time = time.perf_counter()
             print()
+
+            if args.verbose:
+                eval_tokens = len(runtime.loaded_model.tokenizer.encode(full_response))
+
+                total_duration = end_time - start_time
+                if first_token_time is not None:
+                    prompt_eval_duration = first_token_time - start_time
+                    eval_duration = end_time - first_token_time
+                else:
+                    prompt_eval_duration = total_duration
+                    eval_duration = 0.0
+
+                prompt_eval_rate = prompt_tokens / prompt_eval_duration if prompt_eval_duration > 0 else 0
+                eval_rate = eval_tokens / eval_duration if eval_duration > 0 else 0
+
+                print(f"\ntotal duration:       {total_duration * 1000:.2f}ms")
+                print(f"prompt eval count:    {prompt_tokens} token(s)")
+                print(f"prompt eval duration: {prompt_eval_duration * 1000:.2f}ms")
+                print(f"prompt eval rate:     {prompt_eval_rate:.2f} tokens/s")
+                print(f"eval count:           {eval_tokens} token(s)")
+                print(f"eval duration:        {eval_duration * 1000:.2f}ms")
+                print(f"eval rate:            {eval_rate:.2f} tokens/s")
+
+                if runtime.last_cache is not None:
+                    stats = runtime.last_cache.memory_stats()
+                    print(f"KV Cache Size:        {stats.total_bytes / (1024*1024):.2f} MB")
+                    print(f"Compression Ratio:    {stats.compression_ratio:.2f}x\n")
 
             history.append({"role": "assistant", "content": full_response})
 

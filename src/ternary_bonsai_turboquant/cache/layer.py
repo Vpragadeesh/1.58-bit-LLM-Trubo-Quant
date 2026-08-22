@@ -236,6 +236,9 @@ class TurboQuantCacheLayer(CacheLayerMixin):
     def get_max_cache_shape(self) -> int:
         return self.sliding_window if self.sliding_window is not None else -1
 
+    def get_max_length(self) -> int | None:
+        return self.sliding_window
+
     def reset(self) -> None:
         self.packed_key_chunks.clear()
         self.packed_value_chunks.clear()
