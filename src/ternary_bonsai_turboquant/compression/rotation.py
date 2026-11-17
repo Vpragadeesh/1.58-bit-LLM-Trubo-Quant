@@ -134,10 +134,21 @@ def build_rotation_state(
         else:
             permutation = None
 
+        # Precompute the dense operator M = P @ H @ diag(signs) once so that
+        # apply/inverse are a single batched matmul instead of the multi-stage
+        # FWHT butterfly (which allocates per stage and dominates decode cost).
+        # H is symmetric and orthogonal, so inverse(x) = x @ M holds exactly.
+        from ..kernels.cpu import fwht_last_dim as _fwht
+        hadamard = _fwht(torch.eye(dimension, dtype=dtype))
+        if permutation is not None:
+            hadamard = hadamard.index_select(0, permutation.to("cpu"))
+        dense = (hadamard * signs.to("cpu", dtype=dtype)).to(device=device, dtype=dtype)
+
         return RotationState(
             backend=backend,
             dimension=dimension,
             seed=seed,
+            matrix=dense,
             signs=signs,
             permutation=permutation,
         )

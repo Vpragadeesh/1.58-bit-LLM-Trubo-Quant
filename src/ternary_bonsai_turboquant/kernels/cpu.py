@@ -27,7 +27,7 @@ def fwht_last_dim(tensor: torch.Tensor) -> torch.Tensor:
         raise ValueError("FWHT requires a power-of-two last dimension.")
 
     compute_dtype = _compute_dtype(tensor.dtype)
-    work = tensor.to(dtype=compute_dtype).contiguous()
+    work = tensor.to(dtype=compute_dtype).contiguous().clone()
     stride = 1
     while stride < width:
         work = work.reshape(*work.shape[:-1], -1, 2 * stride)
@@ -64,12 +64,11 @@ def inverse_randomized_hadamard(
 ) -> torch.Tensor:
     """Invert a TurboQuant-style randomized Hadamard transform."""
 
-    work = tensor
+    compute_dtype = _compute_dtype(tensor.dtype)
+    work = tensor.to(dtype=compute_dtype).clone()
     if permutation is not None:
         inverse_permutation = torch.argsort(permutation.to(device=tensor.device))
         work = work.index_select(-1, inverse_permutation)
-    compute_dtype = _compute_dtype(tensor.dtype)
-    work = work.to(dtype=compute_dtype)
     work = fwht_last_dim(work)
     return (work * signs.to(device=tensor.device, dtype=compute_dtype)).to(dtype=tensor.dtype)
 
@@ -109,7 +108,7 @@ def compressed_attn_scores(
     Returns:
         ``(*, qlen, klen)`` attention logits equal to ``query @ dequantized_keys.T``.
     """
-    rotated_query = rotation_state.apply(query)
+    rotated_query = rotation_state.apply(query).to(device=code_indices.device, dtype=torch.float32)
     rotated_keys = centroids.to(device=code_indices.device, dtype=torch.float32)[code_indices.long()]
     rotated_keys = rotated_keys * per_vector_scale.unsqueeze(-1)
     return rotated_query @ rotated_keys.transpose(-1, -2)

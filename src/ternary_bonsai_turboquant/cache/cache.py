@@ -62,9 +62,11 @@ class TurboQuantCache(Cache):
             num_layers = _infer_num_layers(config)
         if sliding_window is None and config is not None:
             text_config = config.get_text_config(decoder=True) if hasattr(config, "get_text_config") else config
-            sliding_window = getattr(text_config, "sliding_window", None) or getattr(
-                text_config, "attention_chunk_size", None
-            )
+            sliding_window = getattr(text_config, "sliding_window", None)
+            if sliding_window is not None and not getattr(text_config, "use_sliding_window", True):
+                sliding_window = None
+            if sliding_window is None:
+                sliding_window = getattr(text_config, "attention_chunk_size", None)
 
         self.allocator = allocator or TurboQuantCacheAllocator(
             bits=bits,

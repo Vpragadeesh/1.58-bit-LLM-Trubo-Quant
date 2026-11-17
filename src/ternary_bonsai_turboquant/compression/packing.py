@@ -35,9 +35,17 @@ def pack_values(values: torch.Tensor, bits: int) -> torch.Tensor:
     """
 
     _validate_bits(bits)
-    values = values.to(torch.long).reshape(-1)
     if values.numel() == 0:
         return torch.empty(0, dtype=torch.uint8, device=values.device)
+
+    if bits == 4:
+        pad = (-values.numel()) % 2
+        if pad:
+            values = torch.cat([values.reshape(-1), torch.zeros(pad, dtype=values.dtype, device=values.device)])
+        values = values.view(-1, 2).to(torch.uint8)
+        return (values[:, 0] & 0x0F) | (values[:, 1] << 4)
+
+    values = values.to(torch.long).reshape(-1)
     if bits == 8:
         return values.to(torch.uint8).clone()
 
@@ -69,6 +77,13 @@ def unpack_values(packed: torch.Tensor, bits: int, count: int) -> torch.Tensor:
         return torch.empty(0, dtype=torch.uint8, device=packed.device)
     if bits == 8:
         return packed[:count].clone()
+
+    if bits == 4:
+        packed = packed.view(-1)
+        values = torch.empty(packed.numel() * 2, dtype=torch.uint8, device=packed.device)
+        values[0::2] = packed & 0x0F
+        values[1::2] = (packed >> 4) & 0x0F
+        return values[:count]
 
     values_per_block, bytes_per_block = _block_geometry(bits)
     mask = (1 << bits) - 1

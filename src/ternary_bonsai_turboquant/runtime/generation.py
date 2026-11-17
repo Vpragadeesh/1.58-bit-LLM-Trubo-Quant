@@ -30,16 +30,54 @@ class GenerationEngine:
         self.scheduler = GenerationScheduler(loaded_model, cache_factory)
         self.last_cache: TurboQuantCache | None = None
 
+    def _chunked_prefill(self, inputs: dict[str, Any], generate_kwargs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        input_ids = inputs.get("input_ids")
+        if input_ids is None or input_ids.shape[-1] <= 1024:
+            return inputs, generate_kwargs
+            
+        chunk_size = 1024
+        past_key_values = generate_kwargs.get("past_key_values", None)
+        
+        for i in range(0, input_ids.shape[-1] - 1, chunk_size):
+            end_idx = min(i + chunk_size, input_ids.shape[-1] - 1)
+            chunk_ids = input_ids[:, i:end_idx]
+            
+            chunk_kwargs = {}
+            if "attention_mask" in inputs:
+                chunk_kwargs["attention_mask"] = inputs["attention_mask"][:, :end_idx]
+                
+            outputs = self.loaded_model.model(
+                input_ids=chunk_ids,
+                past_key_values=past_key_values,
+                use_cache=True,
+                return_dict=True,
+                **chunk_kwargs
+            )
+            past_key_values = outputs.past_key_values
+            
+        new_inputs = dict(inputs)
+        new_inputs["input_ids"] = input_ids[:, -1:]
+        
+        new_kwargs = dict(generate_kwargs)
+        new_kwargs["past_key_values"] = past_key_values
+        return new_inputs, new_kwargs
+
     def generate(self, request: GenerationRequest) -> GenerationResult:
         scheduled = self.scheduler.schedule(request, streaming=False)
         self.last_cache = scheduled.cache
         start = time.perf_counter()
         with torch.no_grad():
-            output_ids = self.loaded_model.model.generate(**scheduled.inputs, **scheduled.generate_kwargs)
+            inputs, generate_kwargs = self._chunked_prefill(scheduled.inputs, scheduled.generate_kwargs)
+            output_ids = self.loaded_model.model.generate(**inputs, **generate_kwargs)
         elapsed = time.perf_counter() - start
         prompt_length = scheduled.inputs["input_ids"].shape[-1]
-        generated_length = output_ids.shape[-1] - prompt_length
-        text = self.loaded_model.tokenizer.decode(output_ids[0], skip_special_tokens=True)
+        # Chunked prefill hands only the final prompt token to ``generate``, so the
+        # number of generated tokens is relative to what ``generate`` actually saw.
+        model_input_length = inputs["input_ids"].shape[-1]
+        generated_length = output_ids.shape[-1] - model_input_length
+        text = self.loaded_model.tokenizer.decode(
+            output_ids[0, model_input_length:], skip_special_tokens=True
+        )
         return GenerationResult(
             prompt=request.prompt,
             text=text,
@@ -50,10 +88,12 @@ class GenerationEngine:
 
     def stream(self, request: GenerationRequest) -> Iterator[str]:
         scheduled = self.scheduler.schedule(request, streaming=True)
+        self.last_cache = scheduled.cache
 
         def _run() -> None:
             with torch.no_grad():
-                self.loaded_model.model.generate(**scheduled.inputs, **scheduled.generate_kwargs)
+                inputs, generate_kwargs = self._chunked_prefill(scheduled.inputs, scheduled.generate_kwargs)
+                self.loaded_model.model.generate(**inputs, **generate_kwargs)
 
         thread = threading.Thread(target=_run, daemon=True)
         thread.start()

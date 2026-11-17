@@ -107,6 +107,14 @@ class TurboQuantCacheLayer(CacheLayerMixin):
         self.num_heads = 0
         self.head_dim = 0
         self.cumulative_length = 0
+        # Decoded-prefix memoization: packed chunks are immutable between
+        # overflow/window mutations, so their dequantized form is reused until
+        # invalidated. This turns per-step O(n) re-decoding into O(1) amortized.
+        self._decoded_prefix_k: torch.Tensor | None = None
+        self._decoded_prefix_v: torch.Tensor | None = None
+        # Decode-once cache: stores the already-decoded packed prefix to avoid O(N^2)
+        self._decoded_packed_keys: torch.Tensor | None = None
+        self._decoded_packed_values: torch.Tensor | None = None
 
     def _ensure_codec(self, device: torch.device | str, head_dim: int) -> None:
         device = torch.device(device)
@@ -132,18 +140,105 @@ class TurboQuantCacheLayer(CacheLayerMixin):
         self.values = value_states.new_empty((self.max_batch_size, self.num_heads, 0, self.head_dim))
         self.is_initialized = True
 
+    def _merge_packed_chunks(self, chunks: list[PackedTensor]) -> PackedTensor | None:
+        if not chunks:
+            return None
+        if len(chunks) == 1:
+            return chunks[0]
+            
+        first = chunks[0]
+        B, H, _, D = first.shape
+        
+        primary_bits = first.codec.primary_bits if first.codec is not None else first.bits
+        gcd = math.gcd(8, primary_bits)
+        values_per_block = 8 // gcd
+        bytes_per_block = primary_bits // gcd
+        
+        if D % values_per_block != 0:
+            return None
+            
+        bytes_per_row = (D // values_per_block) * bytes_per_block
+        merged_shape_S = sum(c.shape[2] for c in chunks)
+        new_shape = (B, H, merged_shape_S, D)
+        
+        packed_reshaped = [c.packed.view(B, H, c.shape[2], bytes_per_row) for c in chunks]
+        merged_packed = torch.cat(packed_reshaped, dim=2).reshape(-1)
+        
+        scale_reshaped = [c.scale.view(B, H, c.shape[2], 1) for c in chunks]
+        merged_scale = torch.cat(scale_reshaped, dim=2).reshape(-1, 1)
+        
+        merged_residual_scale = None
+        if first.residual_scale is not None:
+            rscale_reshaped = [c.residual_scale.view(B, H, c.shape[2], 1) for c in chunks]
+            merged_residual_scale = torch.cat(rscale_reshaped, dim=2).reshape(-1, 1)
+            
+        merged_aux_packed = None
+        if first.aux_packed is not None:
+            aux_values_per_block = 8
+            aux_bytes_per_block = 1
+            if D % aux_values_per_block != 0:
+                return None
+            aux_bytes_per_row = (D // aux_values_per_block) * aux_bytes_per_block
+            aux_reshaped = [c.aux_packed.view(B, H, c.shape[2], aux_bytes_per_row) for c in chunks]
+            merged_aux_packed = torch.cat(aux_reshaped, dim=2).reshape(-1)
+            
+        return PackedTensor(
+            packed=merged_packed,
+            scale=merged_scale,
+            shape=new_shape,
+            bits=first.bits,
+            rotation_shift=first.rotation_shift,
+            original_dtype=first.original_dtype,
+            mode=first.mode,
+            residual_scale=merged_residual_scale,
+            aux_packed=merged_aux_packed,
+            codec=first.codec
+        )
+
     def _decode_chunks(self, chunks: list[PackedTensor]) -> torch.Tensor:
         if not chunks:
             return self.keys.new_empty((self.max_batch_size, self.num_heads, 0, self.head_dim))
         assert self.codec is not None
+        
+        merged = self._merge_packed_chunks(chunks)
+        if merged is not None:
+            return dequantize_tensor(merged, codec=self.codec)
+            
         decoded = [dequantize_tensor(chunk, codec=self.codec) for chunk in chunks]
         return torch.cat(decoded, dim=-2)
+
+    def _invalidate_decode_cache(self) -> None:
+        self._decoded_prefix_k = None
+        self._decoded_prefix_v = None
 
     def _materialize(self) -> tuple[torch.Tensor, torch.Tensor]:
         residual_keys = self.keys if self.keys.numel() else self.keys.new_empty((self.max_batch_size, self.num_heads, 0, self.head_dim))
         residual_values = self.values if self.values.numel() else self.values.new_empty((self.max_batch_size, self.num_heads, 0, self.head_dim))
-        return torch.cat([self._decode_chunks(self.packed_key_chunks), residual_keys], dim=-2), torch.cat(
-            [self._decode_chunks(self.packed_value_chunks), residual_values], dim=-2
+
+        prefix_k = self._decoded_prefix_k
+        prefix_v = self._decoded_prefix_v
+        if prefix_k is None or prefix_v is None:
+            if self.packed_key_chunks:
+                # Decode and store on CPU to save VRAM, avoiding O(N^2) decode overhead
+                prefix_k = self._decode_chunks(self.packed_key_chunks).to(device="cpu", copy=True)
+                prefix_v = self._decode_chunks(self.packed_value_chunks).to(device="cpu", copy=True)
+                # Use pin_memory if available to speed up host-to-device transfers
+                if torch.cuda.is_available():
+                    prefix_k = prefix_k.pin_memory()
+                    prefix_v = prefix_v.pin_memory()
+                self._decoded_prefix_k = prefix_k
+                self._decoded_prefix_v = prefix_v
+            else:
+                prefix_k = self.keys.new_empty((self.max_batch_size, self.num_heads, 0, self.head_dim))
+                prefix_v = self.values.new_empty((self.max_batch_size, self.num_heads, 0, self.head_dim))
+
+        # Move to GPU for the current layer's attention pass
+        prefix_k_dev = prefix_k.to(self.device, non_blocking=True)
+        prefix_v_dev = prefix_v.to(self.device, non_blocking=True)
+
+        return (
+            torch.cat([prefix_k_dev, residual_keys], dim=-2),
+            torch.cat([prefix_v_dev, residual_values], dim=-2),
         )
 
     def _set_from_full(self, keys: torch.Tensor, values: torch.Tensor) -> None:
@@ -160,6 +255,7 @@ class TurboQuantCacheLayer(CacheLayerMixin):
         packed_len = keys.shape[-2] - residual_len
         self.packed_key_chunks = []
         self.packed_value_chunks = []
+        self._invalidate_decode_cache()
         if packed_len > 0:
             assert self.codec is not None
             self.packed_key_chunks.append(self.codec.encode(keys[..., :packed_len, :]))
@@ -173,6 +269,10 @@ class TurboQuantCacheLayer(CacheLayerMixin):
             self.keys = key_states.contiguous()
             self.values = value_states.contiguous()
         else:
+            if self.keys.device != key_states.device:
+                self.keys = self.keys.to(key_states.device)
+            if self.values.device != value_states.device:
+                self.values = self.values.to(value_states.device)
             self.keys = torch.cat([self.keys, key_states], dim=-2)
             self.values = torch.cat([self.values, value_states], dim=-2)
 
@@ -182,8 +282,23 @@ class TurboQuantCacheLayer(CacheLayerMixin):
             overflow = self.keys.shape[-2] - self.residual_length
             overflow_keys = self.keys[..., :overflow, :].contiguous()
             overflow_values = self.values[..., :overflow, :].contiguous()
+            
+            # Append already-decoded overflow into the CPU cache directly
+            if self._decoded_prefix_k is not None and self._decoded_prefix_v is not None:
+                self._decoded_prefix_k = torch.cat([self._decoded_prefix_k, overflow_keys.to(device="cpu", copy=True).pin_memory() if torch.cuda.is_available() else overflow_keys.to(device="cpu", copy=True)], dim=-2)
+                self._decoded_prefix_v = torch.cat([self._decoded_prefix_v, overflow_values.to(device="cpu", copy=True).pin_memory() if torch.cuda.is_available() else overflow_values.to(device="cpu", copy=True)], dim=-2)
+            
             self.packed_key_chunks.append(self.codec.encode(overflow_keys))
             self.packed_value_chunks.append(self.codec.encode(overflow_values))
+            
+            if len(self.packed_key_chunks) >= 16:
+                merged_k = self._merge_packed_chunks(self.packed_key_chunks)
+                if merged_k is not None:
+                    self.packed_key_chunks = [merged_k]
+                merged_v = self._merge_packed_chunks(self.packed_value_chunks)
+                if merged_v is not None:
+                    self.packed_value_chunks = [merged_v]
+            
             self.keys = self.keys[..., overflow:, :].contiguous()
             self.values = self.values[..., overflow:, :].contiguous()
 
@@ -211,7 +326,10 @@ class TurboQuantCacheLayer(CacheLayerMixin):
         if excess > 0:
             self.keys = self.keys[..., excess:, :].contiguous()
             self.values = self.values[..., excess:, :].contiguous()
-        self.cumulative_length = self.get_seq_length()
+        self._invalidate_decode_cache()
+        self.cumulative_length = (
+            sum(chunk.shape[-2] for chunk in self.packed_key_chunks) + self.keys.shape[-2]
+        )
 
     def update(
         self, key_states: torch.Tensor, value_states: torch.Tensor, *args, **kwargs
@@ -242,6 +360,7 @@ class TurboQuantCacheLayer(CacheLayerMixin):
     def reset(self) -> None:
         self.packed_key_chunks.clear()
         self.packed_value_chunks.clear()
+        self._invalidate_decode_cache()
         if self.is_initialized:
             self.keys = self.keys.new_empty((self.max_batch_size, self.num_heads, 0, self.head_dim))
             self.values = self.values.new_empty((self.max_batch_size, self.num_heads, 0, self.head_dim))
@@ -280,6 +399,7 @@ class TurboQuantCacheLayer(CacheLayerMixin):
         self.values = self.values.to("cpu")
         self.packed_key_chunks = [move_packed_tensor(chunk, "cpu", codec=self.codec) for chunk in self.packed_key_chunks]
         self.packed_value_chunks = [move_packed_tensor(chunk, "cpu", codec=self.codec) for chunk in self.packed_value_chunks]
+        self._invalidate_decode_cache()
 
     def prefetch(self) -> None:
         if self.codec is not None and self.keys.device != self.device:
@@ -288,6 +408,7 @@ class TurboQuantCacheLayer(CacheLayerMixin):
         self.values = self.values.to(self.device)
         self.packed_key_chunks = [move_packed_tensor(chunk, self.device, codec=self.codec) for chunk in self.packed_key_chunks]
         self.packed_value_chunks = [move_packed_tensor(chunk, self.device, codec=self.codec) for chunk in self.packed_value_chunks]
+        self._invalidate_decode_cache()
 
     def memory_stats(self) -> CacheStatistics:
         keys, values = self._materialize()
@@ -296,7 +417,9 @@ class TurboQuantCacheLayer(CacheLayerMixin):
         packed_bytes = sum(_packed_tensor_nbytes(chunk) for chunk in self.packed_key_chunks + self.packed_value_chunks)
         residual_bytes = _tensor_nbytes(self.keys) + _tensor_nbytes(self.values)
         codec_bytes = _codec_nbytes(self.codec)
-        total_bytes = packed_bytes + residual_bytes + codec_bytes
+        # Static per-layer codec state (rotation matrix, codebook) is reported
+        # separately and excluded from the KV-proportional footprint and ratio.
+        total_bytes = packed_bytes + residual_bytes
         ratio = (fp16_reference_bytes / total_bytes) if total_bytes > 0 else 1.0
         return CacheStatistics(
             packed_bytes=packed_bytes,

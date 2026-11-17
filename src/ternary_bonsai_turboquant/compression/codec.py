@@ -165,9 +165,23 @@ def _encode_mse(codec: TurboQuantCodec, tensor: torch.Tensor) -> PackedTensor:
     flat, shape = _flatten_last_dim(tensor)
     norms = flat.norm(dim=-1, keepdim=True).clamp_min(1e-6)
     unit = flat / norms
-    rotated = codec.rotation_state.apply(unit)
-    indices = _quantize_rotated(rotated, codec.codebook)
-    packed = pack_values(indices.reshape(-1), codec.primary_bits)
+    
+    CHUNK_SIZE = 2048
+    packed_chunks = []
+    
+    if flat.shape[0] == 0:
+        rotated = codec.rotation_state.apply(unit)
+        indices = _quantize_rotated(rotated, codec.codebook)
+        packed_chunks.append(pack_values(indices.reshape(-1), codec.primary_bits))
+
+    for i in range(0, flat.shape[0], CHUNK_SIZE):
+        chunk_unit = unit[i:i + CHUNK_SIZE]
+        rotated = codec.rotation_state.apply(chunk_unit)
+        indices = _quantize_rotated(rotated, codec.codebook)
+        packed_chunks.append(pack_values(indices.reshape(-1), codec.primary_bits))
+        
+    packed = torch.cat(packed_chunks)
+    
     return PackedTensor(
         packed=packed,
         scale=norms.to(torch.float32),
@@ -185,27 +199,47 @@ def _encode_prod(codec: TurboQuantCodec, tensor: torch.Tensor) -> PackedTensor:
     norms = flat.norm(dim=-1, keepdim=True).clamp_min(1e-6)
     unit = flat / norms
 
-    mse_rotated = codec.rotation_state.apply(unit)
-    mse_indices = _quantize_rotated(mse_rotated, codec.codebook)
-    mse_packed = pack_values(mse_indices.reshape(-1), codec.primary_bits)
-    mse_recon_rotated = _dequantize_indices(mse_indices, codec.codebook)
-    mse_recon_unit = codec.rotation_state.inverse(mse_recon_rotated)
+    CHUNK_SIZE = 2048
+    mse_packed_chunks = []
+    qjl_bits_chunks = []
+    residual_scale_chunks = []
 
-    residual = unit - mse_recon_unit
-    residual_scale = residual.norm(dim=-1, keepdim=True).clamp_min(1e-6)
-    qjl_projection = residual @ codec.qjl_matrix.T.to(device=residual.device, dtype=residual.dtype)
-    qjl_bits = pack_sign_bits(qjl_projection)
+    if flat.shape[0] == 0:
+        mse_rotated = codec.rotation_state.apply(unit)
+        mse_indices = _quantize_rotated(mse_rotated, codec.codebook)
+        mse_packed_chunks.append(pack_values(mse_indices.reshape(-1), codec.primary_bits))
+        mse_recon_unit = codec.rotation_state.inverse(_dequantize_indices(mse_indices, codec.codebook))
+        residual = unit - mse_recon_unit
+        residual_scale_chunks.append(residual.norm(dim=-1, keepdim=True).clamp_min(1e-6))
+        qjl_projection = residual @ codec.qjl_matrix.T.to(device=residual.device, dtype=residual.dtype)
+        qjl_bits_chunks.append(pack_sign_bits(qjl_projection))
+
+    for i in range(0, flat.shape[0], CHUNK_SIZE):
+        chunk_unit = unit[i:i + CHUNK_SIZE]
+        mse_rotated = codec.rotation_state.apply(chunk_unit)
+        mse_indices = _quantize_rotated(mse_rotated, codec.codebook)
+        mse_packed_chunks.append(pack_values(mse_indices.reshape(-1), codec.primary_bits))
+        
+        mse_recon_rotated = _dequantize_indices(mse_indices, codec.codebook)
+        mse_recon_unit = codec.rotation_state.inverse(mse_recon_rotated)
+        
+        residual = chunk_unit - mse_recon_unit
+        residual_scale = residual.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+        residual_scale_chunks.append(residual_scale)
+        
+        qjl_projection = residual @ codec.qjl_matrix.T.to(device=residual.device, dtype=residual.dtype)
+        qjl_bits_chunks.append(pack_sign_bits(qjl_projection))
 
     return PackedTensor(
-        packed=mse_packed,
+        packed=torch.cat(mse_packed_chunks),
         scale=norms.to(torch.float32),
         shape=shape,
         bits=codec.bits,
         rotation_shift=codec.seed,
         original_dtype=tensor.dtype,
         mode=TurboQuantMode.PROD,
-        residual_scale=residual_scale.to(torch.float32),
-        aux_packed=qjl_bits,
+        residual_scale=torch.cat(residual_scale_chunks).to(torch.float32),
+        aux_packed=torch.cat(qjl_bits_chunks),
         codec=codec,
     )
 

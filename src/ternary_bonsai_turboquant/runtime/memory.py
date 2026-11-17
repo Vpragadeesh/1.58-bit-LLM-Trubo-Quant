@@ -95,7 +95,7 @@ def measure_memory_breakdown(
     else:
         fp16_kv_bytes, _ = config_kv_bytes(model, config, sequence_length)
 
-    kv_cache_mb = _bytes_to_mb(max(turboquant_kv_bytes, fp16_kv_bytes))
+    kv_cache_mb = _bytes_to_mb(turboquant_kv_bytes if cache is not None else fp16_kv_bytes)
 
     allocated_mb = snapshot.cuda_allocated_mb
     reserved_mb = snapshot.cuda_reserved_mb

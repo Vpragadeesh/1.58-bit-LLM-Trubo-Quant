@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import pytest
 import torch
 from transformers import LlamaConfig
 
 from ternary_bonsai_turboquant.cache import TurboQuantCache, TurboQuantCacheLayer
+from ternary_bonsai_turboquant.compression import TurboQuantCodec, TurboQuantMode, dequantize_tensor
 
 
 def _make_layer() -> TurboQuantCacheLayer:
@@ -54,3 +56,91 @@ def test_cache_container_initializes_from_config():
     cache.update(k, v, layer_idx=0)
     cache.update(k, v, layer_idx=1)
     assert cache.get_seq_length() == 1
+
+
+def test_prod_mode_multi_chunk_merge_matches_per_chunk_decode():
+    codec = TurboQuantCodec(dimension=8, bits=4, mode=TurboQuantMode.PROD, seed=1)
+    torch.manual_seed(0)
+    chunks = [codec.encode(torch.randn(1, 2, 2, 8)) for _ in range(3)]
+
+    layer = TurboQuantCacheLayer(bits=4, mode=TurboQuantMode.PROD, residual_length=1, rotation_shift=1)
+    merged = layer._merge_packed_chunks(chunks)
+    assert merged is not None
+
+    merged_decoded = dequantize_tensor(merged, codec=codec)
+    per_chunk = torch.cat([dequantize_tensor(chunk, codec=codec) for chunk in chunks], dim=-2)
+    assert torch.allclose(merged_decoded, per_chunk)
+
+
+def test_merge_packed_chunks_guards_aux_when_head_dim_not_multiple_of_8():
+    codec = TurboQuantCodec(dimension=6, bits=5, mode=TurboQuantMode.PROD, seed=1)
+    torch.manual_seed(0)
+    chunks = [codec.encode(torch.randn(1, 2, 2, 6)) for _ in range(2)]
+
+    layer = TurboQuantCacheLayer(bits=5, mode=TurboQuantMode.PROD, residual_length=1, rotation_shift=1)
+    assert layer._merge_packed_chunks(chunks) is None
+
+
+def test_prod_mode_survives_many_packed_chunks():
+    layer = TurboQuantCacheLayer(bits=4, mode=TurboQuantMode.PROD, residual_length=1, rotation_shift=1)
+    out_k = out_v = None
+    for _ in range(20):
+        out_k, out_v = layer.update(torch.randn(1, 2, 1, 8), torch.randn(1, 2, 1, 8))
+    assert layer.get_seq_length() == 20
+    assert out_k.shape[-2] == 20
+    assert out_v.shape[-2] == 20
+
+
+def test_sliding_window_length_stays_bounded():
+    window = 8
+    layer = TurboQuantCacheLayer(
+        bits=4, residual_length=4, sliding_window=window, rotation_shift=1
+    )
+    out_k = None
+    for _ in range(20):
+        out_k, _ = layer.update(torch.randn(1, 2, 1, 8), torch.randn(1, 2, 1, 8))
+
+    actual_tokens = sum(chunk.shape[-2] for chunk in layer.packed_key_chunks) + layer.keys.shape[-2]
+    assert actual_tokens == window
+    assert layer.get_seq_length() == window
+    assert out_k.shape[-2] == window
+
+
+def test_sliding_window_ignored_when_use_sliding_window_is_false():
+    config = LlamaConfig(
+        vocab_size=128,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=64,
+        sliding_window=8,
+        use_sliding_window=False,
+    )
+    cache = TurboQuantCache.from_config(config, bits=4, residual_length=2)
+    assert cache.sliding_window is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_update_after_offload_stays_on_device():
+    layer = TurboQuantCacheLayer(bits=4, residual_length=2, rotation_shift=1)
+    k = torch.randn(1, 2, 1, 8, device="cuda")
+    v = torch.randn(1, 2, 1, 8, device="cuda")
+    layer.update(k, v)
+    layer.offload()
+    out_k, out_v = layer.update(k, v)
+    assert out_k.device.type == "cuda"
+    assert out_v.device.type == "cuda"
+
+
+def test_memory_stats_excludes_static_codec_from_ratio():
+    layer = TurboQuantCacheLayer(bits=4, residual_length=4, rotation_shift=1)
+    for _ in range(20):
+        layer.update(torch.randn(1, 2, 1, 8), torch.randn(1, 2, 1, 8))
+
+    stats = layer.memory_stats()
+    assert stats.total_bytes == stats.packed_bytes + stats.residual_bytes
+    assert stats.compression_ratio == pytest.approx(
+        stats.fp16_reference_bytes / stats.total_bytes
+    )

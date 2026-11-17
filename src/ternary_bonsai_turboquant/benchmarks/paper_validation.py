@@ -80,7 +80,7 @@ def validate_paper_claims(
     """
     device = torch.device(device)
     generator = torch.Generator().manual_seed(seed)
-    x = torch.randn(vector_count, dimension, generator=generator, device=device)
+    x = torch.randn(vector_count, dimension, generator=generator).to(device)
     x = x / x.norm(dim=-1, keepdim=True).clamp_min(1e-6)
 
     result = PaperValidationResult(

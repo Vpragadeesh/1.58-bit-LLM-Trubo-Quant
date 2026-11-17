@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pytest
 import torch
 
 from ternary_bonsai_turboquant.compression import (
@@ -229,3 +230,46 @@ def test_paper_claims_reproduce_distortion_and_unbiasedness():
     assert result.prod_unbiased
     assert result.mse_biased_at_low_bits
     assert BOUND_CONSTANT > 2.1
+
+
+def test_fwht_last_dim_does_not_mutate_input():
+    from ternary_bonsai_turboquant.kernels import fwht_last_dim
+
+    x = torch.randn(2, 8)
+    original = x.clone()
+    fwht_last_dim(x)
+    assert torch.equal(x, original)
+
+
+def test_inverse_randomized_hadamard_does_not_mutate_input():
+    from ternary_bonsai_turboquant.kernels import inverse_randomized_hadamard
+
+    signs = torch.ones(8)
+    x = torch.randn(2, 8)
+    original = x.clone()
+    inverse_randomized_hadamard(x, signs=signs, permutation=None)
+    assert torch.equal(x, original)
+
+
+def test_compressed_attn_scores_supports_fp16_inputs():
+    from ternary_bonsai_turboquant.compression import compressed_attn_scores
+
+    torch.manual_seed(2)
+    batch, heads, qlen, klen, dim = 2, 4, 3, 4, 128
+    query = torch.randn(batch, heads, qlen, dim, dtype=torch.float16)
+    key = torch.randn(batch, heads, klen, dim, dtype=torch.float16)
+
+    packed_key = quantize_tensor(
+        key.reshape(batch * heads, klen, dim), bits=4, mode=TurboQuantMode.MSE, seed=0
+    )
+    scores = compressed_attn_scores(query.reshape(batch * heads, qlen, dim), packed_key)
+    assert scores.shape == (batch * heads, qlen, klen)
+    assert torch.isfinite(scores).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_validate_paper_claims_runs_on_cuda():
+    from ternary_bonsai_turboquant.benchmarks import validate_paper_claims
+
+    result = validate_paper_claims(dimension=32, vector_count=64, bits=(4,), seed=0, device="cuda")
+    assert len(result.rows) == 1

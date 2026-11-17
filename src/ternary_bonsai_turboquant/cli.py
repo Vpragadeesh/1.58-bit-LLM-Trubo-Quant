@@ -36,6 +36,7 @@ def _build_runtime(args: argparse.Namespace) -> TurboQuantRuntime:
         local_files_only=args.local_files_only,
         use_flash_attention_2=args.flash_attention_2,
         compile_model=args.compile_model,
+        load_in_4bit=args.load_in_4bit,
         bits=args.bits,
         residual_length=args.residual_length,
         rotation_shift=args.rotation_shift,
@@ -71,6 +72,8 @@ def build_parser() -> argparse.ArgumentParser:
         )
         command_parser.add_argument("--flash-attention-2", action="store_true")
         command_parser.add_argument("--compile-model", action="store_true")
+        command_parser.add_argument("--load-in-4bit", action="store_true",
+                                    help="Load model weights in 4-bit NF4 via bitsandbytes (CUDA only)")
         command_parser.add_argument("--trust-remote-code", action="store_true")
         command_parser.add_argument("--local-files-only", action="store_true")
 

@@ -4,7 +4,10 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 import torch
-from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+import os
+os.environ["BNB_CUDA_VERSION"] = "130"
+
+from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 from transformers.configuration_utils import PretrainedConfig
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
@@ -29,6 +32,7 @@ class ModelLoadSpec:
     local_files_only: bool = False
     use_flash_attention_2: bool = False
     compile_model: bool = False
+    load_in_4bit: bool = False
 
 
 @dataclass(slots=True)
@@ -87,12 +91,26 @@ class DefaultModelAdapter:
             model_kwargs["torch_dtype"] = getattr(torch, spec.torch_dtype) if isinstance(spec.torch_dtype, str) else spec.torch_dtype
         if spec.use_flash_attention_2:
             model_kwargs["attn_implementation"] = "flash_attention_2"
+        else:
+            model_kwargs["attn_implementation"] = "sdpa"
+
+        if spec.load_in_4bit and torch.cuda.is_available():
+            if spec.torch_dtype == "auto" or spec.torch_dtype is None:
+                compute_dtype = torch.float16
+            else:
+                compute_dtype = getattr(torch, spec.torch_dtype) if isinstance(spec.torch_dtype, str) else spec.torch_dtype
+            model_kwargs["quantization_config"] = BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_compute_dtype=compute_dtype,
+                bnb_4bit_quant_type="nf4",
+            )
+            model_kwargs["device_map"] = spec.device_map or {"": 0}
 
         model = AutoModelForCausalLM.from_pretrained(spec.model_name_or_path, **model_kwargs)
         model.eval()
         if spec.compile_model and hasattr(torch, "compile"):
             model = torch.compile(model)
-        if spec.device_map is None:
+        if spec.device_map is None and "device_map" not in model_kwargs:
             model = model.to(_resolve_device(spec.device))
         return model
 
@@ -101,14 +119,14 @@ class DefaultModelAdapter:
 
 
 def resolve_model_adapter(model_name_or_path: str, config: PretrainedConfig | None = None) -> DefaultModelAdapter:
-    model_type = (getattr(config, "model_type", "") or model_name_or_path).lower()
-    if "bonsai" in model_type or "ternary" in model_type:
+    model_type = getattr(config, "model_type", "").lower()
+    type_and_path = model_type + " " + model_name_or_path.lower()
+    
+    if "bonsai" in type_and_path or "ternary" in type_and_path:
         from .bonsai import BonsaiModelAdapter
-
         return BonsaiModelAdapter()
-    if "bitnet" in model_type:
+    if "bitnet" in type_and_path:
         from .bitnet import BitNetModelAdapter
-
         return BitNetModelAdapter()
     return DefaultModelAdapter()
 
