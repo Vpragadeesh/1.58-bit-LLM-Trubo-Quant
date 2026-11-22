@@ -28,6 +28,7 @@ class CacheMetadata:
     device: str
     dtype: str
     sliding_window: int | None
+    sink_tokens: int = 4
 
 
 @dataclass(slots=True)
@@ -81,12 +82,15 @@ class TurboQuantCacheLayer(CacheLayerMixin):
         seed: int = 0,
         rotation_shift: int | None = None,
         residual_length: int = 128,
+        sink_tokens: int = 4,
         sliding_window: int | None = None,
         layer_idx: int = 0,
     ):
         super().__init__()
         if residual_length < 1:
             raise ValueError("residual_length must be positive")
+        if sink_tokens < 0:
+            raise ValueError("sink_tokens must be non-negative")
         if rotation_shift is not None and seed == 0:
             seed = rotation_shift
         self.bits = bits
@@ -95,6 +99,7 @@ class TurboQuantCacheLayer(CacheLayerMixin):
         self.seed = seed
         self.rotation_shift = seed
         self.residual_length = residual_length
+        self.sink_tokens = sink_tokens
         self.sliding_window = sliding_window
         self.layer_idx = layer_idx
         self.is_sliding = sliding_window is not None
@@ -212,8 +217,17 @@ class TurboQuantCacheLayer(CacheLayerMixin):
         self._decoded_prefix_v = None
 
     def _materialize(self) -> tuple[torch.Tensor, torch.Tensor]:
-        residual_keys = self.keys if self.keys.numel() else self.keys.new_empty((self.max_batch_size, self.num_heads, 0, self.head_dim))
-        residual_values = self.values if self.values.numel() else self.values.new_empty((self.max_batch_size, self.num_heads, 0, self.head_dim))
+        if self.keys.numel():
+            sink_len = min(self.sink_tokens, self.keys.shape[-2])
+            sink_keys = self.keys[..., :sink_len, :]
+            sink_values = self.values[..., :sink_len, :]
+            residual_keys = self.keys[..., sink_len:, :]
+            residual_values = self.values[..., sink_len:, :]
+        else:
+            sink_keys = self.keys
+            sink_values = self.values
+            residual_keys = self.keys
+            residual_values = self.values
 
         prefix_k = self._decoded_prefix_k
         prefix_v = self._decoded_prefix_v
@@ -237,8 +251,8 @@ class TurboQuantCacheLayer(CacheLayerMixin):
         prefix_v_dev = prefix_v.to(self.device, non_blocking=True)
 
         return (
-            torch.cat([prefix_k_dev, residual_keys], dim=-2),
-            torch.cat([prefix_v_dev, residual_values], dim=-2),
+            torch.cat([sink_keys, prefix_k_dev, residual_keys], dim=-2),
+            torch.cat([sink_values, prefix_v_dev, residual_values], dim=-2),
         )
 
     def _set_from_full(self, keys: torch.Tensor, values: torch.Tensor) -> None:
@@ -247,22 +261,31 @@ class TurboQuantCacheLayer(CacheLayerMixin):
         self.dtype = keys.dtype
         self._ensure_codec(self.device, self.head_dim)
 
-        if self.sliding_window is not None and keys.shape[-2] > self.sliding_window:
-            keys = keys[..., -self.sliding_window :, :]
-            values = values[..., -self.sliding_window :, :]
+        # Attention sinks are the first `sink_tokens` entries and stay exact.
+        sink_len = min(self.sink_tokens, keys.shape[-2])
+        sink_keys = keys[..., :sink_len, :].contiguous()
+        sink_values = values[..., :sink_len, :].contiguous()
+        body_keys = keys[..., sink_len:, :]
+        body_values = values[..., sink_len:, :]
 
-        residual_len = min(self.residual_length, keys.shape[-2])
-        packed_len = keys.shape[-2] - residual_len
+        if self.sliding_window is not None:
+            body_budget = max(self.sliding_window - sink_len, 0)
+            if body_keys.shape[-2] > body_budget:
+                body_keys = body_keys[..., -body_budget:, :]
+                body_values = body_values[..., -body_budget:, :]
+
+        residual_len = min(self.residual_length, body_keys.shape[-2])
+        packed_len = body_keys.shape[-2] - residual_len
         self.packed_key_chunks = []
         self.packed_value_chunks = []
         self._invalidate_decode_cache()
         if packed_len > 0:
             assert self.codec is not None
-            self.packed_key_chunks.append(self.codec.encode(keys[..., :packed_len, :]))
-            self.packed_value_chunks.append(self.codec.encode(values[..., :packed_len, :]))
-        self.keys = keys[..., packed_len:, :].contiguous()
-        self.values = values[..., packed_len:, :].contiguous()
-        self.cumulative_length = keys.shape[-2]
+            self.packed_key_chunks.append(self.codec.encode(body_keys[..., :packed_len, :]))
+            self.packed_value_chunks.append(self.codec.encode(body_values[..., :packed_len, :]))
+        self.keys = torch.cat([sink_keys, body_keys[..., packed_len:, :]], dim=-2).contiguous()
+        self.values = torch.cat([sink_values, body_values[..., packed_len:, :]], dim=-2).contiguous()
+        self.cumulative_length = self.keys.shape[-2]
 
     def _append_residual(self, key_states: torch.Tensor, value_states: torch.Tensor) -> None:
         if self.keys.numel() == 0:
@@ -278,10 +301,13 @@ class TurboQuantCacheLayer(CacheLayerMixin):
 
     def _pack_overflow(self) -> None:
         assert self.codec is not None
-        while self.keys.shape[-2] > self.residual_length:
-            overflow = self.keys.shape[-2] - self.residual_length
-            overflow_keys = self.keys[..., :overflow, :].contiguous()
-            overflow_values = self.values[..., :overflow, :].contiguous()
+        floor = self.sink_tokens + self.residual_length
+        while self.keys.shape[-2] > floor:
+            overflow = self.keys.shape[-2] - floor
+            # Never quantize the leading attention-sink tokens.
+            start = min(self.sink_tokens, self.keys.shape[-2] - overflow)
+            overflow_keys = self.keys[..., start : start + overflow, :].contiguous()
+            overflow_values = self.values[..., start : start + overflow, :].contiguous()
             
             # Append already-decoded overflow into the CPU cache directly
             if self._decoded_prefix_k is not None and self._decoded_prefix_v is not None:
@@ -299,8 +325,12 @@ class TurboQuantCacheLayer(CacheLayerMixin):
                 if merged_v is not None:
                     self.packed_value_chunks = [merged_v]
             
-            self.keys = self.keys[..., overflow:, :].contiguous()
-            self.values = self.values[..., overflow:, :].contiguous()
+            self.keys = torch.cat(
+                [self.keys[..., :start, :], self.keys[..., start + overflow :, :]], dim=-2
+            ).contiguous()
+            self.values = torch.cat(
+                [self.values[..., :start, :], self.values[..., start + overflow :, :]], dim=-2
+            ).contiguous()
 
     def _apply_window_cap(self) -> None:
         if self.sliding_window is None or self.cumulative_length <= self.sliding_window:
@@ -324,8 +354,17 @@ class TurboQuantCacheLayer(CacheLayerMixin):
                 self.packed_value_chunks.insert(0, self.codec.encode(kept_values))
             excess = 0
         if excess > 0:
-            self.keys = self.keys[..., excess:, :].contiguous()
-            self.values = self.values[..., excess:, :].contiguous()
+            # Trim only the non-sink region; attention sinks are never dropped.
+            sink_len = min(self.sink_tokens, self.keys.shape[-2])
+            rest_keys = self.keys[..., sink_len:, :]
+            rest_values = self.values[..., sink_len:, :]
+            trim = min(excess, rest_keys.shape[-2])
+            self.keys = torch.cat(
+                [self.keys[..., :sink_len, :], rest_keys[..., trim:, :]], dim=-2
+            ).contiguous()
+            self.values = torch.cat(
+                [self.values[..., :sink_len, :], rest_values[..., trim:, :]], dim=-2
+            ).contiguous()
         self._invalidate_decode_cache()
         self.cumulative_length = (
             sum(chunk.shape[-2] for chunk in self.packed_key_chunks) + self.keys.shape[-2]
@@ -442,4 +481,5 @@ class TurboQuantCacheLayer(CacheLayerMixin):
             device=str(self.keys.device),
             dtype=str(self.dtype),
             sliding_window=self.sliding_window,
+            sink_tokens=self.sink_tokens,
         )

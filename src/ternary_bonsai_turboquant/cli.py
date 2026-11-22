@@ -6,7 +6,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from .benchmark import benchmark_ttft, write_benchmark_csv
-from .compression import RotationBackend
+from .compression import RotationBackend, TurboQuantMode
 from .runtime import TurboQuantRuntime, TurboQuantRuntimeConfig
 from .runtime.instrumentation import StagedTimingProfiler
 from .runtime.memory import MemoryMonitor, measure_memory_breakdown
@@ -39,8 +39,10 @@ def _build_runtime(args: argparse.Namespace) -> TurboQuantRuntime:
         load_in_4bit=args.load_in_4bit,
         bits=args.bits,
         residual_length=args.residual_length,
+        sink_tokens=args.sink_tokens,
         rotation_shift=args.rotation_shift,
         rotation_backend=RotationBackend(args.rotation_backend),
+        mode=args.mode,
     )
     runtime = TurboQuantRuntime(config)
     runtime.load()
@@ -63,7 +65,15 @@ def build_parser() -> argparse.ArgumentParser:
         command_parser.add_argument("--dtype", default="auto")
         command_parser.add_argument("--device-map", default=None)
         command_parser.add_argument("--bits", type=int, default=4)
+        command_parser.add_argument(
+            "--mode",
+            default=TurboQuantMode.MSE,
+            choices=[TurboQuantMode.MSE, TurboQuantMode.PROD],
+            help="TurboQuant codec mode (default: mse)",
+        )
         command_parser.add_argument("--residual-length", type=int, default=128)
+        command_parser.add_argument("--sink-tokens", type=int, default=4,
+                                    help="Number of leading attention-sink tokens kept in FP16")
         command_parser.add_argument("--rotation-shift", type=int, default=1)
         command_parser.add_argument(
             "--rotation-backend",

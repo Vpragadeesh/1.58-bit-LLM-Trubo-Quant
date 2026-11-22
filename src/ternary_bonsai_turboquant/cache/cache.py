@@ -51,6 +51,7 @@ class TurboQuantCache(Cache):
         rotation_backend: RotationBackend = RotationBackend.RANDOM_ORTHOGONAL,
         seed: int = 0,
         residual_length: int = 128,
+        sink_tokens: int = 4,
         sliding_window: int | None = None,
         offloading: bool = False,
         offload_only_non_sliding: bool = True,
@@ -74,6 +75,7 @@ class TurboQuantCache(Cache):
             rotation_backend=rotation_backend,
             seed=seed,
             residual_length=residual_length,
+            sink_tokens=sink_tokens,
             sliding_window=sliding_window,
         )
         self.bits = bits
@@ -81,6 +83,7 @@ class TurboQuantCache(Cache):
         self.rotation_backend = rotation_backend
         self.seed = seed
         self.residual_length = residual_length
+        self.sink_tokens = sink_tokens
         self.sliding_window = sliding_window
         layers = [
             TurboQuantCacheLayer(
@@ -89,6 +92,7 @@ class TurboQuantCache(Cache):
                 rotation_backend=self.allocator.rotation_backend,
                 seed=self.allocator.layer_seed(layer_idx),
                 residual_length=self.allocator.residual_length,
+                sink_tokens=self.allocator.sink_tokens,
                 sliding_window=self.allocator.sliding_window,
                 layer_idx=layer_idx,
             )
@@ -106,6 +110,7 @@ class TurboQuantCache(Cache):
         rotation_backend: RotationBackend = RotationBackend.RANDOM_ORTHOGONAL,
         seed: int = 0,
         residual_length: int = 128,
+        sink_tokens: int = 4,
         sliding_window: int | None = None,
         offloading: bool = False,
         offload_only_non_sliding: bool = True,
@@ -117,6 +122,7 @@ class TurboQuantCache(Cache):
             rotation_backend=rotation_backend,
             seed=seed,
             residual_length=residual_length,
+            sink_tokens=sink_tokens,
             sliding_window=sliding_window,
             offloading=offloading,
             offload_only_non_sliding=offload_only_non_sliding,

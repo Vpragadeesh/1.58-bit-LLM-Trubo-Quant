@@ -14,6 +14,7 @@ class TurboQuantCacheAllocator:
     rotation_backend: RotationBackend = RotationBackend.RANDOM_ORTHOGONAL
     seed: int = 0
     residual_length: int = 128
+    sink_tokens: int = 4
     sliding_window: int | None = None
 
     def layer_seed(self, layer_idx: int) -> int:

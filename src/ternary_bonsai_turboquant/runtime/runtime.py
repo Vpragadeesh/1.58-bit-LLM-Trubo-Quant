@@ -54,6 +54,7 @@ class TurboQuantRuntime:
             rotation_backend=self.config.rotation_backend,
             seed=self.config.rotation_shift,
             residual_length=self.config.residual_length,
+            sink_tokens=self.config.sink_tokens,
             sliding_window=self.config.sliding_window,
         )
         return TurboQuantCache.from_config(self.loaded_model.config, **kwargs)

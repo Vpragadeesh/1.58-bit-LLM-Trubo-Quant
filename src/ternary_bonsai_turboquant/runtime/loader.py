@@ -12,6 +12,7 @@ class TurboQuantRuntimeConfig(ModelLoadSpec):
 
     bits: int = 4
     residual_length: int = 128
+    sink_tokens: int = 4
     rotation_shift: int = 0
     sliding_window: int | None = None
     mode: str = "mse"

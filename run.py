@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 
 from ternary_bonsai_turboquant.runtime import TurboQuantRuntime, TurboQuantRuntimeConfig
-from ternary_bonsai_turboquant.compression import RotationBackend
+from ternary_bonsai_turboquant.compression import RotationBackend, TurboQuantMode
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -25,12 +25,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dtype", default="auto")
     p.add_argument("--device-map", default=None)
     p.add_argument("--bits", type=int, default=4)
+    p.add_argument("--mode", default=TurboQuantMode.MSE,
+                   choices=[TurboQuantMode.MSE, TurboQuantMode.PROD],
+                   help="TurboQuant codec mode (default: mse)")
     p.add_argument("--residual-length", type=int, default=128)
+    p.add_argument("--sink-tokens", type=int, default=4,
+                   help="Number of leading attention-sink tokens kept in FP16")
     p.add_argument("--rotation-shift", type=int, default=1)
     p.add_argument("--rotation-backend", default=RotationBackend.RANDOM_ORTHOGONAL.value,
                    choices=[b.value for b in RotationBackend])
     p.add_argument("--flash-attention-2", action="store_true")
     p.add_argument("--compile-model", action="store_true")
+    p.add_argument("--load-in-4bit", action="store_true",
+                   help="Load model weights in 4-bit NF4 via bitsandbytes (CUDA only)")
     p.add_argument("--trust-remote-code", action="store_true")
     p.add_argument("--local-files-only", action="store_true")
     p.add_argument("--no-turboquant-cache", action="store_true",
@@ -59,13 +66,26 @@ def main() -> int:
         local_files_only=args.local_files_only,
         use_flash_attention_2=args.flash_attention_2,
         compile_model=args.compile_model,
+        load_in_4bit=args.load_in_4bit,
         bits=args.bits,
         residual_length=args.residual_length,
+        sink_tokens=args.sink_tokens,
         rotation_shift=args.rotation_shift,
         rotation_backend=RotationBackend(args.rotation_backend),
+        mode=args.mode,
     )
     runtime = TurboQuantRuntime(config)
     runtime.load()
+    
+    tokenizer = runtime.loaded_model.tokenizer
+    if getattr(tokenizer, "chat_template", None) is None:
+        tokenizer.chat_template = (
+            "{% for message in messages %}"
+            "{{ message['role'] | capitalize + ': ' + message['content'] + '\\n' }}"
+            "{% endfor %}"
+            "{% if add_generation_prompt %}Assistant: {% endif %}"
+        )
+
     print("Model loaded. Type 'quit' or 'exit' to stop. Ctrl+C to exit.\n", file=sys.stderr)
 
     history = []
