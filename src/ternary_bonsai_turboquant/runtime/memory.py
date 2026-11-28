@@ -69,7 +69,7 @@ def measure_memory_breakdown(
     cache: TurboQuantCache | None,
     sequence_length: int,
     *,
-    reset_peak: bool = True,
+    reset_peak: bool = False,
 ) -> dict[str, Any]:
     """Build a model-aware memory breakdown for a completed generation.
 

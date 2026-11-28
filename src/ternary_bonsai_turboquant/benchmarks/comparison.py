@@ -1,8 +1,12 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 import csv
+import functools
+import inspect
 import json
+
+import torch
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
@@ -21,6 +25,11 @@ class BackendSpec:
     label: str
     mode: str
     bits: int
+    key_bits: int | None = None
+    value_bits: int | None = None
+    residual_length: int = 128
+    sink_tokens: int = 4
+    use_turboquant_cache: bool = True
 
 
 @dataclass(slots=True)
@@ -30,14 +39,16 @@ class ComparisonRun:
     label: str
     mode: str
     bits: int
-    latency_seconds: float
-    tokens_per_second: float
-    ttft_seconds: float
-    compression_ratio: float
-    packed_bytes: int
-    fp16_reference_bytes: int
-    memory_before: MemorySnapshot
-    memory_after: MemorySnapshot
+    key_bits: int | None = None
+    value_bits: int | None = None
+    latency_seconds: float = 0.0
+    tokens_per_second: float = 0.0
+    ttft_seconds: float = 0.0
+    compression_ratio: float = 0.0
+    packed_bytes: int = 0
+    fp16_reference_bytes: int = 0
+    memory_before: MemorySnapshot | None = None
+    memory_after: MemorySnapshot | None = None
 
     @classmethod
     def from_result(
@@ -52,6 +63,8 @@ class ComparisonRun:
             label=spec.label,
             mode=spec.mode,
             bits=spec.bits,
+            key_bits=spec.key_bits,
+            value_bits=spec.value_bits,
             latency_seconds=result.elapsed_seconds,
             tokens_per_second=result.tokens_per_second,
             ttft_seconds=result.ttft_seconds or 0.0,
@@ -69,6 +82,8 @@ def to_row(run: ComparisonRun) -> dict[str, object]:
         "label": run.label,
         "mode": run.mode,
         "bits": run.bits,
+        "key_bits": run.key_bits,
+        "value_bits": run.value_bits,
         "latency_seconds": run.latency_seconds,
         "tokens_per_second": run.tokens_per_second,
         "ttft_seconds": run.ttft_seconds,
@@ -84,30 +99,40 @@ def to_row(run: ComparisonRun) -> dict[str, object]:
 def compare_backends(
     specs: list[BackendSpec],
     *,
-    run_once: Callable[[], object],
+    run_once: Callable,
     current_cache: Callable[[], TurboQuantCache | None],
     prompt: str,
     input_token_count: int,
 ) -> list[ComparisonRun]:
     """Run the same generation under several cache backends and report each.
 
-    ``run_once`` is invoked once per spec and returns the generation result.
-    ``current_cache`` must return the live cache the generation just populated
-    (or ``None``) so compression ratio and byte footprint can be measured.
+    ``run_once`` may be a 0-arg callable or a 1-arg callable accepting a
+    ``BackendSpec``. In the latter case it is bound with ``functools.partial``
+    before being passed to ``benchmark_ttft``.
     """
 
+    try:
+        signature = inspect.signature(run_once)
+        params = list(signature.parameters.values())
+        accepts_positional = any(
+            p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            for p in params
+        )
+    except (TypeError, ValueError):
+        accepts_positional = False
+
     runs: list[ComparisonRun] = []
-    output_token_count: int | None = None
 
     for spec in specs:
+        if accepts_positional:
+            call = functools.partial(run_once, spec)
+        else:
+            call = run_once
         result = benchmark_ttft(
-            run_once,
+            call,
             prompt=prompt,
             input_token_count=input_token_count,
-            output_token_count=output_token_count,
         )
-        if output_token_count is None:
-            output_token_count = result.output_token_count
         active = current_cache()
         if active is None:
             ratio, packed, reference = 0.0, 0, 0
@@ -119,6 +144,76 @@ def compare_backends(
         runs.append(ComparisonRun.from_result(spec, result, ratio, packed, reference))
 
     return runs
+
+
+def compare_runtime_specs(runtime, specs, *, prompt, max_new_tokens=64, temperature=0.0, top_p=1.0, output_dir=None):
+    """Run a list of BackendSpecs against a live TurboQuantRuntime."""
+    from ..runtime.instrumentation import StagedTimingProfiler
+    from ..runtime.memory import measure_memory_breakdown
+
+    saved = {
+        "bits": getattr(runtime.config, "bits", None),
+        "mode": getattr(runtime.config, "mode", None),
+        "key_bits": getattr(runtime.config, "key_bits", None),
+        "value_bits": getattr(runtime.config, "value_bits", None),
+        "residual_length": getattr(runtime.config, "residual_length", None),
+        "sink_tokens": getattr(runtime.config, "sink_tokens", None),
+    }
+
+    try:
+        def run_once(spec):
+            # Apply this spec's config to the shared runtime.
+            runtime.config.bits = spec.bits
+            if spec.mode not in (None, "none"):
+                runtime.config.mode = spec.mode
+            runtime.config.key_bits = spec.key_bits
+            runtime.config.value_bits = spec.value_bits
+            runtime.config.residual_length = spec.residual_length
+            runtime.config.sink_tokens = spec.sink_tokens
+
+            if torch.cuda.is_available():
+                torch.cuda.reset_peak_memory_stats()
+            profiler = StagedTimingProfiler(runtime.loaded_model.model)
+            gen_result, staged = profiler.measure(
+                lambda: runtime.generate_text(
+                    prompt,
+                    max_new_tokens=max_new_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    use_turboquant_cache=spec.use_turboquant_cache,
+                )
+            )
+            breakdown = measure_memory_breakdown(
+                runtime.loaded_model.model,
+                runtime.loaded_model.config,
+                runtime.last_cache,
+                gen_result.input_token_count + gen_result.output_token_count,
+                reset_peak=False,
+            )
+            return type(
+                "_Result",
+                (),
+                {
+                    "output_token_count": gen_result.output_token_count,
+                    "staged_timing": staged.as_dict(),
+                    "memory_breakdown": breakdown,
+                },
+            )()
+
+        current_cache = lambda: runtime.last_cache
+        runs = run_comparison_report(
+            specs,
+            run_once=run_once,
+            current_cache=current_cache,
+            prompt=prompt,
+            input_token_count=runtime.loaded_model.tokenizer(prompt, return_tensors="pt")["input_ids"].shape[-1],
+            output_dir=output_dir,
+        )
+        return runs
+    finally:
+        for key, value in saved.items():
+            if value is not None:
+                setattr(runtime.config, key, value)
 
 
 def _write_results(runs: list[ComparisonRun], output_dir: Path) -> tuple[str, str]:
