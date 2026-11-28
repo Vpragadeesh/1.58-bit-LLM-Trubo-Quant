@@ -48,6 +48,8 @@ class TurboQuantCache(Cache):
         *,
         bits: int = 4,
         mode: str = TurboQuantMode.MSE,
+        key_bits: int | None = None,
+        value_bits: int | None = None,
         rotation_backend: RotationBackend = RotationBackend.RANDOM_ORTHOGONAL,
         seed: int = 0,
         residual_length: int = 128,
@@ -72,6 +74,8 @@ class TurboQuantCache(Cache):
         self.allocator = allocator or TurboQuantCacheAllocator(
             bits=bits,
             mode=mode,
+            key_bits=key_bits,
+            value_bits=value_bits,
             rotation_backend=rotation_backend,
             seed=seed,
             residual_length=residual_length,
@@ -80,6 +84,8 @@ class TurboQuantCache(Cache):
         )
         self.bits = bits
         self.mode = mode
+        self.key_bits = key_bits
+        self.value_bits = value_bits
         self.rotation_backend = rotation_backend
         self.seed = seed
         self.residual_length = residual_length
@@ -91,6 +97,8 @@ class TurboQuantCache(Cache):
                 mode=self.allocator.mode,
                 rotation_backend=self.allocator.rotation_backend,
                 seed=self.allocator.layer_seed(layer_idx),
+                key_bits=self.allocator.key_bits,
+                value_bits=self.allocator.value_bits,
                 residual_length=self.allocator.residual_length,
                 sink_tokens=self.allocator.sink_tokens,
                 sliding_window=self.allocator.sliding_window,
@@ -107,6 +115,8 @@ class TurboQuantCache(Cache):
         *,
         bits: int = 4,
         mode: str = TurboQuantMode.MSE,
+        key_bits: int | None = None,
+        value_bits: int | None = None,
         rotation_backend: RotationBackend = RotationBackend.RANDOM_ORTHOGONAL,
         seed: int = 0,
         residual_length: int = 128,
@@ -119,6 +129,8 @@ class TurboQuantCache(Cache):
             config=config,
             bits=bits,
             mode=mode,
+            key_bits=key_bits,
+            value_bits=value_bits,
             rotation_backend=rotation_backend,
             seed=seed,
             residual_length=residual_length,

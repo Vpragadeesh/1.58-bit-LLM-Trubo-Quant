@@ -76,6 +76,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Load weights in 4-bit NF4 via bitsandbytes (CUDA only).",
     )
     parser.add_argument("--bits", type=int, default=None, help="TurboQuant KV-cache bit width.")
+    parser.add_argument("--key-bits", type=int, default=None, help="Key codec bit width (overrides --bits for Keys).")
+    parser.add_argument("--value-bits", type=int, default=None, help="Value codec bit width (overrides --bits for Values).")
     parser.add_argument("--mode", choices=["mse", "prod"], default=None, help="TurboQuant codec mode.")
     parser.add_argument("--residual-length", type=int, default=None, help="Recent FP16 token window.")
     parser.add_argument("--sink-tokens", type=int, default=None, help="Leading FP16 attention sinks.")
@@ -149,6 +151,8 @@ def build_cache(model, args: argparse.Namespace):
         model.config,
         bits=args.bits,
         mode=args.mode,
+        key_bits=args.key_bits,
+        value_bits=args.value_bits,
         rotation_backend=args.rotation_backend,
         seed=args.rotation_shift,
         residual_length=args.residual_length,
@@ -156,21 +160,71 @@ def build_cache(model, args: argparse.Namespace):
     )
 
 
+def prepare_persistent_turn(model, args, cache, cached_ids, input_ids, attention_mask):
+    """Manage a persistent KV cache across turns.
+
+    Returns ``(cache, cached_ids, gen_input_ids, gen_attention_mask, delta_tokens,
+    reused, prefix_len)``.  ``cached_ids`` is the *previous* full sequence on
+    reuse (caller rebuilds it from the new ``output_ids``); it is ``None`` on
+    rebuild / no-cache.
+    """
+    import torch
+
+    if cache is None:
+        cache = build_cache(model, args)
+
+    reused = False
+    delta_tokens = input_ids.shape[-1]
+    prefix_len = 0
+    if cache is not None and cached_ids is not None:
+        a = cached_ids[0].tolist()
+        b = input_ids[0].tolist()
+        for x, y in zip(a, b):
+            if x == y:
+                prefix_len += 1
+            else:
+                break
+        prefix_len = min(prefix_len, cache.get_seq_length(), input_ids.shape[-1] - 1)
+        if prefix_len > 0:
+            cache.crop(prefix_len)
+            # Keep FULL input_ids / attention_mask: Transformers expects the
+            # complete prompt when past_key_values has length ``prefix_len`` and
+            # prefills exactly ``prompt_tokens - prefix_len`` new tokens.
+            delta_tokens = input_ids.shape[-1] - prefix_len
+            reused = True
+        else:
+            cache = build_cache(model, args)
+            cached_ids = None
+            reused = False
+            prefix_len = 0
+
+    return cache, cached_ids, input_ids, attention_mask, delta_tokens, reused, prefix_len
+
+
 def chat_loop(model, tokenizer, args: argparse.Namespace) -> None:
     history: list[dict[str, str]] = []
     if args.system_prompt:
         history.append({"role": "system", "content": args.system_prompt})
 
-    kv_label = (
-        "FP16 (No TurboQuant)"
-        if args.no_turboquant_cache
-        else f"TurboQuant {args.bits}-bit {args.mode.upper()} (res={args.residual_length}, sink={args.sink_tokens})"
-    )
+    kbits = args.key_bits if args.key_bits is not None else args.bits
+    vbits = args.value_bits if args.value_bits is not None else args.bits
+    if args.no_turboquant_cache:
+        kv_label = "FP16 (No TurboQuant)"
+    elif (kbits != vbits) or (args.mode == "prod"):
+        kv_label = (
+            f"TurboQuant K={kbits}-bit {args.mode.upper()} / V={vbits}-bit MSE "
+            f"(res={args.residual_length}, sink={args.sink_tokens})"
+        )
+    else:
+        kv_label = f"TurboQuant {args.bits}-bit MSE (res={args.residual_length}, sink={args.sink_tokens})"
     print(f"\nModel: {args.model} | Dtype: {args.dtype} | 4-bit weights: {args.load_in_4bit}")
     print(f"Cache: {kv_label}")
     print("Commands: /reset (clear history), /quit (exit)\n")
 
     input_device = next(model.parameters()).device
+
+    cache = None
+    cached_ids = None
 
     while True:
         try:
@@ -185,6 +239,8 @@ def chat_loop(model, tokenizer, args: argparse.Namespace) -> None:
             break
         if user_text.lower() == "/reset":
             history = [{"role": "system", "content": args.system_prompt}] if args.system_prompt else []
+            cache = None
+            cached_ids = None
             print("Conversation history cleared.\n")
             continue
 
@@ -193,7 +249,10 @@ def chat_loop(model, tokenizer, args: argparse.Namespace) -> None:
         inputs = tokenizer(prompt_text, return_tensors="pt").to(input_device)
         prompt_tokens = inputs["input_ids"].shape[-1]
 
-        cache = build_cache(model, args)
+        cache, cached_ids, gen_input_ids, gen_attention_mask, delta_tokens, reused, prefix_len = prepare_persistent_turn(
+            model, args, cache, cached_ids, inputs["input_ids"], inputs.get("attention_mask", torch.ones_like(inputs["input_ids"]))
+        )
+
         streamer = TextIteratorStreamer(
             tokenizer, skip_prompt=True, skip_special_tokens=True
         )
@@ -213,11 +272,14 @@ def chat_loop(model, tokenizer, args: argparse.Namespace) -> None:
             gen_kwargs["do_sample"] = False
 
         errors: list[BaseException] = []
+        result_holder = {"output_ids": None}
 
         def _worker() -> None:
             try:
                 with torch.no_grad():
-                    model.generate(**inputs, **gen_kwargs)
+                    result_holder["output_ids"] = model.generate(
+                        gen_input_ids, attention_mask=gen_attention_mask, **gen_kwargs
+                    )
             except BaseException as exc:  # noqa: BLE001
                 errors.append(exc)
                 streamer.end()
@@ -242,10 +304,23 @@ def chat_loop(model, tokenizer, args: argparse.Namespace) -> None:
 
         if errors:
             history.pop()
+            cache = None
+            cached_ids = None
             print(f"[Error during generation]: {errors[0]}\n")
             continue
 
-        reply = "".join(chunks).strip()
+        output_ids = result_holder["output_ids"]
+        if cache is not None and output_ids is not None:
+            seq_len = cache.get_seq_length()
+            if seq_len <= output_ids.shape[-1]:
+                cached_ids = output_ids[:, :seq_len].detach().clone()
+            else:
+                cached_ids = None
+            if cached_ids is None or cached_ids.shape[-1] != cache.get_seq_length():
+                cache = None
+                cached_ids = None
+
+        reply = tokenizer.decode(output_ids[0, prompt_tokens:], skip_special_tokens=True).strip()
         history.append({"role": "assistant", "content": reply})
 
         if args.verbose:
@@ -256,11 +331,15 @@ def chat_loop(model, tokenizer, args: argparse.Namespace) -> None:
             decode_tps = gen_tokens / decode_s
             output_tps = gen_tokens / total_s
 
-            print(
-                f"\n[stats] prompt={prompt_tokens} tok | gen={gen_tokens} tok | "
-                f"ttft={ttft_s * 1000:.0f}ms | decode={decode_tps:.2f} tok/s | "
-                f"output={output_tps:.2f} tok/s | total={total_s * 1000:.0f}ms"
+            stats_line = f"\n[stats] prompt={prompt_tokens} tok"
+            if reused:
+                stats_line += f" | new_prompt={delta_tokens} tok"
+            stats_line += (
+                f" | gen={gen_tokens} tok | ttft={ttft_s * 1000:.0f}ms | "
+                f"decode={decode_tps:.2f} tok/s | output={output_tps:.2f} tok/s | "
+                f"total={total_s * 1000:.0f}ms"
             )
+            print(stats_line)
             if cache is not None:
                 stats = cache.memory_stats()
                 kv_mb = stats.total_bytes / (1024**2)

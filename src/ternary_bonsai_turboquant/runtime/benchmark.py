@@ -136,6 +136,8 @@ def benchmark_generation(
         base_result.prefill_tokens_per_second = staged.get("prefill_tokens_per_second")
         base_result.decode_tokens_per_second = staged.get("decode_tokens_per_second")
         base_result.total_tokens_per_second = staged.get("total_tokens_per_second")
+        if base_result.ttft_seconds is None:
+            base_result.ttft_seconds = staged.get("ttft_seconds")
     return base_result
 
 
@@ -149,18 +151,14 @@ def benchmark_ttft(
 ) -> BenchmarkResult:
     """Benchmark a generation run and measure time-to-first-token.
 
-    The callable is invoked twice: once to capture the first-token latency and
-    once to fill in the total latency / token-count fields, so the returned
-    ``ttft_seconds`` reflects cold prefetch rather than pre-warmed output.
+    The callable is invoked exactly once (via ``benchmark_generation``). The
+    returned ``ttft_seconds`` comes from the instrumented staged timing when
+    available; otherwise it falls back to ``elapsed_seconds`` so the field is
+    always populated and ``<= elapsed_seconds``.
     """
 
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
-    memory_before = capture_memory_snapshot()
-    start = time.perf_counter()
-    generate()
-    ttft_seconds = time.perf_counter() - start
-
     completed = benchmark_generation(
         generate,
         prompt=prompt,
@@ -168,9 +166,8 @@ def benchmark_ttft(
         output_token_count=output_token_count,
         compression_ratio=compression_ratio,
     )
-    memory_after = completed.memory_after
-    completed.ttft_seconds = ttft_seconds
-    completed.memory_before = memory_before
+    if completed.ttft_seconds is None:
+        completed.ttft_seconds = completed.elapsed_seconds
     return completed
 
 

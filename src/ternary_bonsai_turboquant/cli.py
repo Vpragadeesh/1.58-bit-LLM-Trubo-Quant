@@ -38,6 +38,8 @@ def _build_runtime(args: argparse.Namespace) -> TurboQuantRuntime:
         compile_model=args.compile_model,
         load_in_4bit=args.load_in_4bit,
         bits=args.bits,
+        key_bits=args.key_bits,
+        value_bits=args.value_bits,
         residual_length=args.residual_length,
         sink_tokens=args.sink_tokens,
         rotation_shift=args.rotation_shift,
@@ -65,6 +67,10 @@ def build_parser() -> argparse.ArgumentParser:
         command_parser.add_argument("--dtype", default="auto")
         command_parser.add_argument("--device-map", default=None)
         command_parser.add_argument("--bits", type=int, default=4)
+        command_parser.add_argument("--key-bits", type=int, default=None,
+                                    help="Key codec bit width (overrides --bits for Keys)")
+        command_parser.add_argument("--value-bits", type=int, default=None,
+                                    help="Value codec bit width (overrides --bits for Values)")
         command_parser.add_argument(
             "--mode",
             default=TurboQuantMode.MSE,

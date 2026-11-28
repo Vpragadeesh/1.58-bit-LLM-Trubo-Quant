@@ -102,15 +102,3 @@ def niah_summary(results: list[NiahResult]) -> dict[str, float]:
         "mean_needle_rank": sum(r.needle_rank for r in results) / n,
         "scans": n,
     }
-
-
-def niah_summary(results: list[NiahResult]) -> dict[str, float]:
-    """Aggregate hit rate and mean needle rank across all scans."""
-    n = len(results)
-    if n == 0:
-        return {"hit_rate": 0.0, "mean_needle_rank": 0.0, "scans": 0}
-    return {
-        "hit_rate": sum(1 for r in results if r.hit) / n,
-        "mean_needle_rank": sum(r.needle_rank for r in results) / n,
-        "scans": n,
-    }

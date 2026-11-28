@@ -11,6 +11,8 @@ class TurboQuantRuntimeConfig(ModelLoadSpec):
     """Runtime-facing configuration preserved for compatibility."""
 
     bits: int = 4
+    key_bits: int | None = None
+    value_bits: int | None = None
     residual_length: int = 128
     sink_tokens: int = 4
     rotation_shift: int = 0

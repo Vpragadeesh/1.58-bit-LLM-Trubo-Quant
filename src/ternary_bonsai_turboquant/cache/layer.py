@@ -29,7 +29,8 @@ class CacheMetadata:
     dtype: str
     sliding_window: int | None
     sink_tokens: int = 4
-
+    key_bits: int | None = None
+    value_bits: int | None = None
 
 @dataclass(slots=True)
 class CacheStatistics:
@@ -78,6 +79,8 @@ class TurboQuantCacheLayer(CacheLayerMixin):
         *,
         bits: int = 4,
         mode: str = TurboQuantMode.MSE,
+        key_bits: int | None = None,
+        value_bits: int | None = None,
         rotation_backend: RotationBackend = RotationBackend.RANDOM_ORTHOGONAL,
         seed: int = 0,
         rotation_shift: int | None = None,
@@ -95,6 +98,14 @@ class TurboQuantCacheLayer(CacheLayerMixin):
             seed = rotation_shift
         self.bits = bits
         self.mode = mode
+        self.key_bits = bits if key_bits is None else key_bits
+        self.value_bits = bits if value_bits is None else value_bits
+        if self.key_bits < 1:
+            raise ValueError("key_bits must be at least 1")
+        if self.value_bits < 1:
+            raise ValueError("value_bits must be at least 1")
+        if self.mode == TurboQuantMode.PROD and self.key_bits < 2:
+            raise ValueError("TurboQuantProd requires at least 2 total key bits.")
         self.rotation_backend = rotation_backend
         self.seed = seed
         self.rotation_shift = seed
@@ -104,6 +115,7 @@ class TurboQuantCacheLayer(CacheLayerMixin):
         self.layer_idx = layer_idx
         self.is_sliding = sliding_window is not None
         self.codec: TurboQuantCodec | None = None
+        self.value_codec: TurboQuantCodec | None = None
         self.packed_key_chunks: list[PackedTensor] = []
         self.packed_value_chunks: list[PackedTensor] = []
         self.keys = torch.empty(0)
@@ -117,21 +129,57 @@ class TurboQuantCacheLayer(CacheLayerMixin):
         # invalidated. This turns per-step O(n) re-decoding into O(1) amortized.
         self._decoded_prefix_k: torch.Tensor | None = None
         self._decoded_prefix_v: torch.Tensor | None = None
-        # Decode-once cache: stores the already-decoded packed prefix to avoid O(N^2)
-        self._decoded_packed_keys: torch.Tensor | None = None
-        self._decoded_packed_values: torch.Tensor | None = None
+        # (decoded-prefix memoization is handled by _decoded_prefix_k/_decoded_prefix_v)
 
     def _ensure_codec(self, device: torch.device | str, head_dim: int) -> None:
         device = torch.device(device)
-        if self.codec is None or self.codec.dimension != head_dim or self.codec.device != device:
-            self.codec = TurboQuantCodec(
-                dimension=head_dim,
-                bits=self.bits,
-                mode=self.mode,
-                rotation_backend=self.rotation_backend,
-                seed=self.seed,
-                device=device,
+        key_mode = TurboQuantMode.PROD if self.mode == TurboQuantMode.PROD else TurboQuantMode.MSE
+
+        def _needs_rebuild(codec: TurboQuantCodec | None, mode: str, bits: int) -> bool:
+            return (
+                codec is None
+                or codec.dimension != head_dim
+                or codec.device != device
+                or codec.mode != mode
+                or codec.bits != bits
             )
+
+        # Symmetric MSE shares one codec so static per-layer state
+        # (rotation matrix, codebook) is not doubled.
+        shared = self.mode == TurboQuantMode.MSE and self.key_bits == self.value_bits
+
+        if shared:
+            if _needs_rebuild(self.codec, key_mode, self.key_bits):
+                self.codec = TurboQuantCodec(
+                    dimension=head_dim,
+                    bits=self.key_bits,
+                    mode=key_mode,
+                    rotation_backend=self.rotation_backend,
+                    seed=self.seed,
+                    device=device,
+                )
+            self.value_codec = self.codec
+        else:
+            # PROD mode: QJL (aux_packed) is applied to Keys only; Values
+            # always use MSE, matching the TurboQuant paper.
+            if _needs_rebuild(self.codec, key_mode, self.key_bits):
+                self.codec = TurboQuantCodec(
+                    dimension=head_dim,
+                    bits=self.key_bits,
+                    mode=key_mode,
+                    rotation_backend=self.rotation_backend,
+                    seed=self.seed,
+                    device=device,
+                )
+            if _needs_rebuild(self.value_codec, TurboQuantMode.MSE, self.value_bits):
+                self.value_codec = TurboQuantCodec(
+                    dimension=head_dim,
+                    bits=self.value_bits,
+                    mode=TurboQuantMode.MSE,
+                    rotation_backend=self.rotation_backend,
+                    seed=self.seed,
+                    device=device,
+                )
 
     def _empty_tensor_like(self, ref: torch.Tensor) -> torch.Tensor:
         return ref.new_empty((ref.shape[0], ref.shape[1], 0, ref.shape[-1]))
@@ -200,16 +248,16 @@ class TurboQuantCacheLayer(CacheLayerMixin):
             codec=first.codec
         )
 
-    def _decode_chunks(self, chunks: list[PackedTensor]) -> torch.Tensor:
+    def _decode_chunks(self, chunks: list[PackedTensor], codec: TurboQuantCodec) -> torch.Tensor:
         if not chunks:
             return self.keys.new_empty((self.max_batch_size, self.num_heads, 0, self.head_dim))
-        assert self.codec is not None
-        
+        assert codec is not None
+
         merged = self._merge_packed_chunks(chunks)
         if merged is not None:
-            return dequantize_tensor(merged, codec=self.codec)
-            
-        decoded = [dequantize_tensor(chunk, codec=self.codec) for chunk in chunks]
+            return dequantize_tensor(merged, codec=codec)
+
+        decoded = [dequantize_tensor(chunk, codec=codec) for chunk in chunks]
         return torch.cat(decoded, dim=-2)
 
     def _invalidate_decode_cache(self) -> None:
@@ -234,8 +282,8 @@ class TurboQuantCacheLayer(CacheLayerMixin):
         if prefix_k is None or prefix_v is None:
             if self.packed_key_chunks:
                 # Decode and store on CPU to save VRAM, avoiding O(N^2) decode overhead
-                prefix_k = self._decode_chunks(self.packed_key_chunks).to(device="cpu", copy=True)
-                prefix_v = self._decode_chunks(self.packed_value_chunks).to(device="cpu", copy=True)
+                prefix_k = self._decode_chunks(self.packed_key_chunks, self.codec).to(device="cpu", copy=True)
+                prefix_v = self._decode_chunks(self.packed_value_chunks, self.value_codec).to(device="cpu", copy=True)
                 # Use pin_memory if available to speed up host-to-device transfers
                 if torch.cuda.is_available():
                     prefix_k = prefix_k.pin_memory()
@@ -281,11 +329,12 @@ class TurboQuantCacheLayer(CacheLayerMixin):
         self._invalidate_decode_cache()
         if packed_len > 0:
             assert self.codec is not None
+            assert self.value_codec is not None
             self.packed_key_chunks.append(self.codec.encode(body_keys[..., :packed_len, :]))
-            self.packed_value_chunks.append(self.codec.encode(body_values[..., :packed_len, :]))
+            self.packed_value_chunks.append(self.value_codec.encode(body_values[..., :packed_len, :]))
         self.keys = torch.cat([sink_keys, body_keys[..., packed_len:, :]], dim=-2).contiguous()
         self.values = torch.cat([sink_values, body_values[..., packed_len:, :]], dim=-2).contiguous()
-        self.cumulative_length = self.keys.shape[-2]
+        self.cumulative_length = packed_len + self.keys.shape[-2]
 
     def _append_residual(self, key_states: torch.Tensor, value_states: torch.Tensor) -> None:
         if self.keys.numel() == 0:
@@ -308,15 +357,25 @@ class TurboQuantCacheLayer(CacheLayerMixin):
             start = min(self.sink_tokens, self.keys.shape[-2] - overflow)
             overflow_keys = self.keys[..., start : start + overflow, :].contiguous()
             overflow_values = self.values[..., start : start + overflow, :].contiguous()
-            
-            # Append already-decoded overflow into the CPU cache directly
+
+            # Encode first so the packed chunks carry the quantized representation.
+            enc_k = self.codec.encode(overflow_keys)
+            enc_v = self.value_codec.encode(overflow_values)
+
+            # Append the dequantized (quantized) tensors to the CPU memo, NOT the
+            # raw unquantized overflow, so incremental decode stays consistent.
             if self._decoded_prefix_k is not None and self._decoded_prefix_v is not None:
-                self._decoded_prefix_k = torch.cat([self._decoded_prefix_k, overflow_keys.to(device="cpu", copy=True).pin_memory() if torch.cuda.is_available() else overflow_keys.to(device="cpu", copy=True)], dim=-2)
-                self._decoded_prefix_v = torch.cat([self._decoded_prefix_v, overflow_values.to(device="cpu", copy=True).pin_memory() if torch.cuda.is_available() else overflow_values.to(device="cpu", copy=True)], dim=-2)
-            
-            self.packed_key_chunks.append(self.codec.encode(overflow_keys))
-            self.packed_value_chunks.append(self.codec.encode(overflow_values))
-            
+                dec_k = dequantize_tensor(enc_k, codec=self.codec).to(device="cpu", copy=True)
+                dec_v = dequantize_tensor(enc_v, codec=self.value_codec).to(device="cpu", copy=True)
+                if torch.cuda.is_available():
+                    dec_k = dec_k.pin_memory()
+                    dec_v = dec_v.pin_memory()
+                self._decoded_prefix_k = torch.cat([self._decoded_prefix_k, dec_k], dim=-2)
+                self._decoded_prefix_v = torch.cat([self._decoded_prefix_v, dec_v], dim=-2)
+
+            self.packed_key_chunks.append(enc_k)
+            self.packed_value_chunks.append(enc_v)
+
             if len(self.packed_key_chunks) >= 16:
                 merged_k = self._merge_packed_chunks(self.packed_key_chunks)
                 if merged_k is not None:
@@ -346,12 +405,12 @@ class TurboQuantCacheLayer(CacheLayerMixin):
                 continue
             assert self.codec is not None
             decoded_keys = dequantize_tensor(self.packed_key_chunks.pop(0), codec=self.codec)
-            decoded_values = dequantize_tensor(self.packed_value_chunks.pop(0), codec=self.codec)
+            decoded_values = dequantize_tensor(self.packed_value_chunks.pop(0), codec=self.value_codec)
             kept_keys = decoded_keys[..., excess:, :].contiguous()
             kept_values = decoded_values[..., excess:, :].contiguous()
             if kept_keys.shape[-2] > 0:
                 self.packed_key_chunks.insert(0, self.codec.encode(kept_keys))
-                self.packed_value_chunks.insert(0, self.codec.encode(kept_values))
+                self.packed_value_chunks.insert(0, self.value_codec.encode(kept_values))
             excess = 0
         if excess > 0:
             # Trim only the non-sink region; attention sinks are never dropped.
@@ -432,21 +491,31 @@ class TurboQuantCacheLayer(CacheLayerMixin):
         self._set_from_full(keys[indices, ...], values[indices, ...])
 
     def offload(self) -> None:
+        was_shared = self.value_codec is self.codec
         if self.codec is not None:
             self.codec = self.codec.to("cpu")
+        if was_shared:
+            self.value_codec = self.codec
+        elif self.value_codec is not None:
+            self.value_codec = self.value_codec.to("cpu")
         self.keys = self.keys.to("cpu")
         self.values = self.values.to("cpu")
         self.packed_key_chunks = [move_packed_tensor(chunk, "cpu", codec=self.codec) for chunk in self.packed_key_chunks]
-        self.packed_value_chunks = [move_packed_tensor(chunk, "cpu", codec=self.codec) for chunk in self.packed_value_chunks]
+        self.packed_value_chunks = [move_packed_tensor(chunk, "cpu", codec=self.value_codec) for chunk in self.packed_value_chunks]
         self._invalidate_decode_cache()
 
     def prefetch(self) -> None:
+        was_shared = self.value_codec is self.codec
         if self.codec is not None and self.keys.device != self.device:
             self.codec = self.codec.to(self.device)
+        if was_shared:
+            self.value_codec = self.codec
+        elif self.value_codec is not None:
+            self.value_codec = self.value_codec.to(self.device)
         self.keys = self.keys.to(self.device)
         self.values = self.values.to(self.device)
         self.packed_key_chunks = [move_packed_tensor(chunk, self.device, codec=self.codec) for chunk in self.packed_key_chunks]
-        self.packed_value_chunks = [move_packed_tensor(chunk, self.device, codec=self.codec) for chunk in self.packed_value_chunks]
+        self.packed_value_chunks = [move_packed_tensor(chunk, self.device, codec=self.value_codec) for chunk in self.packed_value_chunks]
         self._invalidate_decode_cache()
 
     def memory_stats(self) -> CacheStatistics:
@@ -456,6 +525,8 @@ class TurboQuantCacheLayer(CacheLayerMixin):
         packed_bytes = sum(_packed_tensor_nbytes(chunk) for chunk in self.packed_key_chunks + self.packed_value_chunks)
         residual_bytes = _tensor_nbytes(self.keys) + _tensor_nbytes(self.values)
         codec_bytes = _codec_nbytes(self.codec)
+        if self.value_codec is not self.codec:
+            codec_bytes += _codec_nbytes(self.value_codec)
         # Static per-layer codec state (rotation matrix, codebook) is reported
         # separately and excluded from the KV-proportional footprint and ratio.
         total_bytes = packed_bytes + residual_bytes
@@ -482,4 +553,6 @@ class TurboQuantCacheLayer(CacheLayerMixin):
             dtype=str(self.dtype),
             sliding_window=self.sliding_window,
             sink_tokens=self.sink_tokens,
+            key_bits=self.key_bits,
+            value_bits=self.value_bits,
         )

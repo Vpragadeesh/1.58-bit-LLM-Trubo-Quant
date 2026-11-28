@@ -11,6 +11,8 @@ class TurboQuantCacheAllocator:
 
     bits: int = 4
     mode: str = TurboQuantMode.MSE
+    key_bits: int | None = None
+    value_bits: int | None = None
     rotation_backend: RotationBackend = RotationBackend.RANDOM_ORTHOGONAL
     seed: int = 0
     residual_length: int = 128

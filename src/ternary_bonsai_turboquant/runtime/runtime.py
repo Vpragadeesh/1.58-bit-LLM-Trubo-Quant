@@ -51,6 +51,8 @@ class TurboQuantRuntime:
             self.loaded_model.config,
             bits=self.config.bits,
             mode=self.config.mode or TurboQuantMode.MSE,
+            key_bits=self.config.key_bits,
+            value_bits=self.config.value_bits,
             rotation_backend=self.config.rotation_backend,
             seed=self.config.rotation_shift,
             residual_length=self.config.residual_length,

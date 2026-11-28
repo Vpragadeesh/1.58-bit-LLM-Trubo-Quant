@@ -53,12 +53,11 @@ def config_kv_bytes(
     )
     num_kv_heads = (
         getattr(text_config, "num_key_value_heads", None)
-        or getattr(text_config, "num_key_value_heads", None)
         or getattr(text_config, "num_attention_heads", None)
     )
     hidden_size = getattr(text_config, "hidden_size", None) or getattr(text_config, "n_embd", 1)
     num_heads = getattr(text_config, "num_attention_heads", 1)
-    head_dim = hidden_size // num_heads if num_heads else 1
+    head_dim = getattr(text_config, "head_dim", None) or (hidden_size // num_heads if num_heads else 1)
     # KV tensors are fp16 (2 bytes) after the 2024 quantization convention.
     fp16_bytes = int(num_layers * num_kv_heads * sequence_length * head_dim * 2 * 2)
     return fp16_bytes, 0

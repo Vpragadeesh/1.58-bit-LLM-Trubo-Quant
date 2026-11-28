@@ -8,11 +8,54 @@ from __future__ import annotations
 
 import argparse
 import sys
+import threading
 import time
 from pathlib import Path
 
+import torch
+from transformers import TextIteratorStreamer
+
 from ternary_bonsai_turboquant.runtime import TurboQuantRuntime, TurboQuantRuntimeConfig
 from ternary_bonsai_turboquant.compression import RotationBackend, TurboQuantMode
+
+
+def prepare_persistent_turn(runtime, cache, cached_ids, input_ids, attention_mask, use_turboquant_cache):
+    """Manage a persistent KV cache across interactive turns.
+
+    Mirrors the CLI helper: reuses the longest exact token prefix, cropping the
+    cache to it, and otherwise rebuilds a fresh cache.
+    """
+    if not use_turboquant_cache:
+        return None, None, input_ids, attention_mask, input_ids.shape[-1], False, 0
+
+    if cache is None:
+        cache = runtime.build_cache()
+
+    reused = False
+    delta_tokens = input_ids.shape[-1]
+    prefix_len = 0
+    if cached_ids is not None:
+        a = cached_ids[0].tolist()
+        b = input_ids[0].tolist()
+        for x, y in zip(a, b):
+            if x == y:
+                prefix_len += 1
+            else:
+                break
+        prefix_len = min(prefix_len, cache.get_seq_length(), input_ids.shape[-1] - 1)
+        if prefix_len > 0:
+            cache.crop(prefix_len)
+            # Keep the FULL prompt: Transformers prefills prompt_tokens - prefix_len
+            # new tokens when past_key_values has length prefix_len.
+            delta_tokens = input_ids.shape[-1] - prefix_len
+            reused = True
+        else:
+            cache = runtime.build_cache()
+            cached_ids = None
+            reused = False
+            prefix_len = 0
+
+    return cache, cached_ids, input_ids, attention_mask, delta_tokens, reused, prefix_len
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -25,6 +68,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dtype", default="auto")
     p.add_argument("--device-map", default=None)
     p.add_argument("--bits", type=int, default=4)
+    p.add_argument("--key-bits", type=int, default=None,
+                   help="Key codec bit width (overrides --bits for Keys)")
+    p.add_argument("--value-bits", type=int, default=None,
+                   help="Value codec bit width (overrides --bits for Values)")
     p.add_argument("--mode", default=TurboQuantMode.MSE,
                    choices=[TurboQuantMode.MSE, TurboQuantMode.PROD],
                    help="TurboQuant codec mode (default: mse)")
@@ -68,6 +115,8 @@ def main() -> int:
         compile_model=args.compile_model,
         load_in_4bit=args.load_in_4bit,
         bits=args.bits,
+        key_bits=args.key_bits,
+        value_bits=args.value_bits,
         residual_length=args.residual_length,
         sink_tokens=args.sink_tokens,
         rotation_shift=args.rotation_shift,
@@ -151,6 +200,9 @@ def main() -> int:
             print(f"Error reading prompt file: {e}")
             return 1
 
+    cache = None
+    cached_ids = None
+
     try:
         while True:
             try:
@@ -163,6 +215,14 @@ def main() -> int:
                 break
             if not user_input:
                 continue
+            if user_input.lower() == "/reset":
+                history = []
+                if args.system_prompt:
+                    history.append({"role": "system", "content": args.system_prompt})
+                cache = None
+                cached_ids = None
+                print("Conversation history cleared.\n")
+                continue
 
             history.append({"role": "user", "content": user_input})
 
@@ -173,25 +233,82 @@ def main() -> int:
 
             prompt_tokens = len(runtime.loaded_model.tokenizer.encode(prompt))
 
+            device = runtime.loaded_model.device
+            inputs = runtime.loaded_model.tokenizer(prompt, return_tensors="pt")
+            input_ids = inputs["input_ids"].to(device)
+            attention_mask = inputs.get("attention_mask", torch.ones_like(input_ids)).to(device)
+
+            cache, cached_ids, gen_ids, gen_mask, delta_tokens, reused, prefix_len = prepare_persistent_turn(
+                runtime, cache, cached_ids, input_ids, attention_mask,
+                use_turboquant_cache=not args.no_turboquant_cache,
+            )
+
+            streamer = TextIteratorStreamer(
+                runtime.loaded_model.tokenizer, skip_prompt=True, skip_special_tokens=True
+            )
+            gen_kwargs = {
+                "max_new_tokens": args.max_new_tokens,
+                "streamer": streamer,
+                "pad_token_id": runtime.loaded_model.tokenizer.pad_token_id
+                or runtime.loaded_model.tokenizer.eos_token_id,
+                "use_cache": True,
+            }
+            if cache is not None:
+                gen_kwargs["past_key_values"] = cache
+            if args.temperature > 0:
+                gen_kwargs["do_sample"] = True
+                gen_kwargs["temperature"] = args.temperature
+                gen_kwargs["top_p"] = args.top_p
+            else:
+                gen_kwargs["do_sample"] = False
+
+            errors: list[BaseException] = []
+            result_holder: dict = {"output_ids": None}
+
+            def _worker() -> None:
+                try:
+                    with torch.no_grad():
+                        result_holder["output_ids"] = runtime.loaded_model.model.generate(
+                            gen_ids, attention_mask=gen_mask, **gen_kwargs
+                        )
+                except BaseException as exc:  # noqa: BLE001
+                    errors.append(exc)
+                    streamer.end()
+
             print("Assistant: ", end="", flush=True)
             full_response = ""
             start_time = time.perf_counter()
             first_token_time = None
 
-            for chunk in runtime.stream_text(
-                prompt,
-                max_new_tokens=args.max_new_tokens,
-                temperature=args.temperature,
-                top_p=args.top_p,
-                use_turboquant_cache=not args.no_turboquant_cache,
-            ):
+            thread = threading.Thread(target=_worker, daemon=True)
+            thread.start()
+            for chunk in streamer:
                 if first_token_time is None and chunk:
                     first_token_time = time.perf_counter()
                 print(chunk, end="", flush=True)
                 full_response += chunk
+            thread.join()
 
             end_time = time.perf_counter()
             print()
+
+            if errors:
+                history.pop()
+                cache = None
+                cached_ids = None
+                print(f"[Error during generation]: {errors[0]}\n")
+                continue
+
+            output_ids = result_holder["output_ids"]
+            if cache is not None and output_ids is not None:
+                seq_len = cache.get_seq_length()
+                if seq_len <= output_ids.shape[-1]:
+                    cached_ids = output_ids[:, :seq_len].detach().clone()
+                else:
+                    cached_ids = None
+                if cached_ids is None or cached_ids.shape[-1] != cache.get_seq_length():
+                    cache = None
+                    cached_ids = None
 
             if args.verbose:
                 eval_tokens = len(runtime.loaded_model.tokenizer.encode(full_response))
@@ -209,14 +326,16 @@ def main() -> int:
 
                 print(f"\ntotal duration:       {total_duration * 1000:.2f}ms")
                 print(f"prompt eval count:    {prompt_tokens} token(s)")
+                if reused:
+                    print(f"new prompt tokens:    {delta_tokens} token(s)")
                 print(f"prompt eval duration: {prompt_eval_duration * 1000:.2f}ms")
                 print(f"prompt eval rate:     {prompt_eval_rate:.2f} tokens/s")
                 print(f"eval count:           {eval_tokens} token(s)")
                 print(f"eval duration:        {eval_duration * 1000:.2f}ms")
                 print(f"eval rate:            {eval_rate:.2f} tokens/s")
 
-                if runtime.last_cache is not None:
-                    stats = runtime.last_cache.memory_stats()
+                if cache is not None:
+                    stats = cache.memory_stats()
                     print(f"KV Cache Size:        {stats.total_bytes / (1024*1024):.2f} MB")
                     print(f"Compression Ratio:    {stats.compression_ratio:.2f}x\n")
 

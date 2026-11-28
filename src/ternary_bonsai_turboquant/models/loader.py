@@ -4,8 +4,6 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 import torch
-import os
-os.environ["BNB_CUDA_VERSION"] = "130"
 
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 from transformers.configuration_utils import PretrainedConfig
@@ -88,7 +86,7 @@ class DefaultModelAdapter:
         if spec.device_map is not None:
             model_kwargs["device_map"] = spec.device_map
         if spec.torch_dtype is not None and spec.torch_dtype != "auto":
-            model_kwargs["torch_dtype"] = getattr(torch, spec.torch_dtype) if isinstance(spec.torch_dtype, str) else spec.torch_dtype
+            model_kwargs["dtype"] = getattr(torch, spec.torch_dtype) if isinstance(spec.torch_dtype, str) else spec.torch_dtype
         if spec.use_flash_attention_2:
             model_kwargs["attn_implementation"] = "flash_attention_2"
         else:
@@ -103,6 +101,7 @@ class DefaultModelAdapter:
                 load_in_4bit=True,
                 bnb_4bit_compute_dtype=compute_dtype,
                 bnb_4bit_quant_type="nf4",
+                bnb_4bit_use_double_quant=True,
             )
             model_kwargs["device_map"] = spec.device_map or {"": 0}
 

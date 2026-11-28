@@ -26,6 +26,7 @@ class StagedTiming:
     total_tokens_per_second: float | None = None
     input_token_count: int | None = None
     output_token_count: int | None = None
+    ttft_seconds: float | None = None
 
     def as_dict(self) -> dict[str, float | int | None]:
         return {
@@ -36,6 +37,7 @@ class StagedTiming:
             "prefill_tokens_per_second": self.prefill_tokens_per_second,
             "decode_tokens_per_second": self.decode_tokens_per_second,
             "total_tokens_per_second": self.total_tokens_per_second,
+            "ttft_seconds": self.ttft_seconds,
         }
 
 
@@ -111,6 +113,7 @@ class StagedTimingProfiler:
                 total_tokens_per_second=None,
                 input_token_count=input_token_count,
                 output_token_count=output_token_count,
+                ttft_seconds=None,
             )
 
         # Convert to durations relative to generation start and consecutive forwards.
@@ -139,6 +142,10 @@ class StagedTimingProfiler:
         prefill_tps = (input_token_count / prefill_seconds) if prefill_seconds > 0 and input_token_count else None
         decode_tps = (output_token_count / decode_seconds) if decode_seconds > 0 and output_token_count else None
         total_tps = (output_token_count / total) if total > 0 and output_token_count else None
+        if prefill_seconds > 0:
+            ttft_seconds = prefill_seconds
+        else:
+            ttft_seconds = durations[0] if durations else None
         staged = StagedTiming(
             prefill_seconds=round(prefill_seconds, 6),
             decode_seconds=round(decode_seconds, 6),
@@ -149,6 +156,7 @@ class StagedTimingProfiler:
             total_tokens_per_second=total_tps,
             input_token_count=input_token_count,
             output_token_count=output_token_count,
+            ttft_seconds=round(ttft_seconds, 6) if ttft_seconds is not None else None,
         )
         return result, staged
 

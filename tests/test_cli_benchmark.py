@@ -75,3 +75,38 @@ def test_cli_benchmark_reports_metrics(tmp_path, capsys):
     assert report["ttft_seconds"] > 0
     assert report["compression_ratio"] is not None
     assert report["compression_ratio"] > 0
+
+
+def test_benchmark_ttft_invokes_generate_once():
+    from ternary_bonsai_turboquant.runtime.benchmark import benchmark_ttft
+
+    calls = {"n": 0}
+
+    def generate():
+        calls["n"] += 1
+        return type("_R", (), {"output_token_count": 4})()
+
+    result = benchmark_ttft(generate, prompt="hi", input_token_count=2, output_token_count=4)
+    assert calls["n"] == 1
+    assert result.ttft_seconds is not None
+    assert 0 < result.ttft_seconds <= result.elapsed_seconds
+
+
+def test_cli_benchmark_ttft_le_elapsed(tmp_path, capsys):
+    from ternary_bonsai_turboquant.cli import main
+
+    _write_tiny_model_dir(tmp_path)
+    rc = main(
+        [
+            "benchmark",
+            "--model",
+            str(tmp_path),
+            "--prompt",
+            "Hello",
+            "--max-new-tokens",
+            "2",
+        ]
+    )
+    assert rc == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["ttft_seconds"] <= report["elapsed_seconds"]

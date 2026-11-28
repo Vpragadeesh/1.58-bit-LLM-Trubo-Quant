@@ -1,13 +1,41 @@
+# --- Python / packaging ---
 __pycache__/
 *.py[cod]
+*.egg-info/
+src/*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.venv-*/
+
+# --- Test / type-check caches ---
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
-.venv/
-venv/
-build/
-dist/
-*.egg-info/
-src/*.egg-info/
 coverage.xml
 .coverage
+
+# --- Generated logs and benchmark artifacts ---
+*.log
+benchmark_results.csv
+bonsai_*.csv
+
+# --- Local scratch files ---
+*_test.txt
+long_prompt*.txt
+.agents/
+opencode-chat.md
+
+# --- Generated codebase dumps ---
+codebase.md
+complete_project.md
+current_codebase.md
+clean_codebase.md
+
+# --- Local configuration / secrets ---
+.env
+
+# --- Web UI (app/frontend) ---
+app/frontend/node_modules/
+app/frontend/dist/

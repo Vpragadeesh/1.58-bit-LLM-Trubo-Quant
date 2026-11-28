@@ -144,3 +144,48 @@ def test_memory_stats_excludes_static_codec_from_ratio():
     assert stats.compression_ratio == pytest.approx(
         stats.fp16_reference_bytes / stats.total_bytes
     )
+
+
+def test_pack_overflow_quantizes_not_bypasses():
+    torch.manual_seed(0)
+    bits = 2
+    layer = TurboQuantCacheLayer(bits=bits, residual_length=2, sink_tokens=0, rotation_shift=1)
+    keys_in = []
+    vals_in = []
+    for _ in range(12):
+        k = torch.randn(1, 2, 1, 8)
+        v = torch.randn(1, 2, 1, 8)
+        keys_in.append(k)
+        vals_in.append(v)
+        layer.update(k, v)
+    raw_k = torch.cat(keys_in, dim=-2)
+    raw_v = torch.cat(vals_in, dim=-2)
+    out_k, out_v = layer._materialize()
+    assert layer.packed_key_chunks and layer.packed_value_chunks
+    # quantized reconstruction is not bitwise identical to raw input at low bits
+    assert not torch.equal(out_k, raw_k)
+    assert not torch.equal(out_v, raw_v)
+    # matches a fresh per-chunk decode of the packed chunks + residual
+    recon_k = torch.cat([dequantize_tensor(c, codec=layer.codec) for c in layer.packed_key_chunks], dim=-2) if layer.packed_key_chunks else layer.keys.new_empty((layer.max_batch_size, layer.num_heads, 0, layer.head_dim))
+    recon_v = torch.cat([dequantize_tensor(c, codec=layer.value_codec) for c in layer.packed_value_chunks], dim=-2) if layer.packed_value_chunks else layer.values.new_empty((layer.max_batch_size, layer.num_heads, 0, layer.head_dim))
+    expected_k = torch.cat([recon_k, layer.keys], dim=-2)
+    expected_v = torch.cat([recon_v, layer.values], dim=-2)
+    assert torch.allclose(out_k, expected_k)
+    assert torch.allclose(out_v, expected_v)
+
+
+def test_set_from_full_preserves_seq_length_with_packed_chunks():
+    torch.manual_seed(0)
+    layer = TurboQuantCacheLayer(bits=4, residual_length=2, sink_tokens=4, rotation_shift=1)
+    for _ in range(20):
+        layer.update(torch.randn(1, 2, 1, 8), torch.randn(1, 2, 1, 8))
+    assert layer.get_seq_length() == 20
+
+    layer.crop(12)
+    assert layer.get_seq_length() == 12
+
+    layer2 = TurboQuantCacheLayer(bits=4, residual_length=2, sink_tokens=4, rotation_shift=1)
+    for _ in range(20):
+        layer2.update(torch.randn(1, 2, 1, 8), torch.randn(1, 2, 1, 8))
+    layer2.reorder_cache(torch.tensor([0]))
+    assert layer2.get_seq_length() == 20
