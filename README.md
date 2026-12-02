@@ -21,14 +21,15 @@ invent Bonsai, TurboQuant, or FlashAttention.
   stay MSE
 - Runtime — load `AutoModelForCausalLM`, generate, stream, `torch.compile`,
   FlashAttention-2, optional NF4 weight load via bitsandbytes
-- Root interactive CLI (`python cli.py`) with persistent multi-turn KV caching
-  and `/reset`
-- Packaged CLI `tbq` — `generate` and `benchmark`
+- Root interactive CLI (`python cli.py`) with persistent multi-turn KV caching,
+  `--compressed-attention`, and `/reset`
+- Packaged CLI `tbq` — `generate`, `benchmark`, and `sweep`
 - Interactive chat via `run.py`, including persistent multi-turn KV caching
 - Web UI (`app/`) — React frontend + FastAPI backend serving `TurboQuantRuntime`
-  over SSE
-- CPU Fast Walsh–Hadamard / compressed attention; CUDA and Triton modules are
-  dispatch hooks that currently call the PyTorch CPU kernels on GPU tensors
+  over SSE (with optional `TBQ_COMPRESSED_ATTENTION`)
+- CPU Fast Walsh–Hadamard / compressed attention and direct bit-packed GQA
+  `@triton.jit` kernels (`kernels/triton.py`) used by `compression/attention.py`;
+  `kernels/cuda.py` provides PyTorch fallback dispatch hooks
 - pytest coverage for cache, codec, runtime, CLI, backend, and algorithm smoke
   tests
 
@@ -101,6 +102,7 @@ python cli.py --preset bonsai --bits 4 --residual-length 16 --sink-tokens 4
 | `--rotation-backend`, `--rotation-shift` | Rotation transform and seed |
 | `--max-new-tokens`, `--temperature`, `--top-p` | Sampling controls |
 | `--system-prompt` | System message prepended to the conversation |
+| `--compressed-attention` | Enable zero-materialization compressed-attention backend (packed GQA Triton kernels on CUDA) |
 | `--no-turboquant-cache` | Use the standard Transformers fp16 KV cache |
 | `--verbose` / `--no-verbose` | Print timing and KV-cache stats (default on) |
 
@@ -167,11 +169,30 @@ Benchmark (JSON to stdout; optional CSV):
 tbq benchmark --model Qwen/Qwen2.5-0.5B-Instruct --prompt "Hello" --csv results.csv
 ```
 
+Long-context VRAM / TTFT / throughput sweep (Markdown, CSV, and JSON outputs):
+
+```bash
+tbq sweep \
+  --model prism-ml/Ternary-Bonsai-1.7B-unpacked \
+  --dtype bfloat16 \
+  --load-in-4bit \
+  --rotation-backend hadamard \
+  --residual-length 16 \
+  --sink-tokens 4 \
+  --lengths 512 1024 2048 4096 8192 16384 \
+  --compressed-attention \
+  --output-dir sweep_results
+```
+
+Sweep flags include `--lengths` (default `512 1024 2048 4096`), `--output-dir`,
+`--configs` (`all`, or comma-separated subset of `fp16,mse4,k4v3,k4v2,prod4`),
+and `--json`.
+
 Shared flags include `--device`, `--dtype`, `--device-map`, `--bits`,
 `--key-bits`, `--value-bits`, `--mode`, `--residual-length`, `--sink-tokens`,
 `--rotation-backend`, `--rotation-shift`, `--flash-attention-2`,
 `--compile-model`, `--load-in-4bit` (CUDA + bitsandbytes NF4),
-`--trust-remote-code`, and `--local-files-only`.
+`--compressed-attention`, `--trust-remote-code`, and `--local-files-only`.
 
 ## `run.py` runtime chat
 
@@ -242,11 +263,11 @@ Public exports also include `TurboQuantCache`, `TurboQuantCacheLayer`,
 | `cli.py` | Root interactive chat CLI (presets, persistent KV cache) |
 | `run.py` | Runtime-driven interactive chat and single-turn prompt-file mode |
 | `setup.sh` | Portable `uv`-based environment bootstrap |
-| `src/ternary_bonsai_turboquant/cli.py` | `tbq` entrypoint (`generate`, `benchmark`) |
+| `src/ternary_bonsai_turboquant/cli.py` | `tbq` entrypoint (`generate`, `benchmark`, `sweep`) |
 | `runtime/` | load, generate, schedule, memory, instrumentation |
 | `cache/` | HF-compatible TurboQuant cache, allocator, offload |
 | `compression/` | rotation, codebook, pack/unpack, codec, compressed attention |
-| `kernels/` | CPU kernels; CUDA/Triton hooks |
+| `kernels/` | CPU kernels and direct bit-packed GQA Triton kernels; CUDA dispatch hooks |
 | `models/` | Transformers loader; BitNet / Bonsai family tags |
 | `benchmarks/` | codec, rotation, latency, memory, NIAH, evals, paper-claim checks |
 | `app/backend/` | FastAPI server (`TurboQuantRuntime`, SSE chat) |

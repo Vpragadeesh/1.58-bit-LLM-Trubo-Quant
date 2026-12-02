@@ -72,6 +72,7 @@ The backend reads environment variables (and `app/backend/.env` via
 | `TBQ_RESIDUAL_LENGTH` | `16` | Recent tokens kept in fp16 |
 | `TBQ_SINK_TOKENS` | `4` | Leading attention-sink tokens kept in fp16 |
 | `TBQ_ROTATION_BACKEND` | `hadamard` | `identity`, `random_orthogonal`, or `hadamard` |
+| `TBQ_COMPRESSED_ATTENTION` | `false` | Enable zero-materialization TurboQuant compressed-attention backend |
 | `TBQ_LAZY_LOAD` | `false` | Skip model loading at startup (tests) |
 | `host` | `127.0.0.1` | Backend bind host |
 | `port` | `8000` | Backend bind port |

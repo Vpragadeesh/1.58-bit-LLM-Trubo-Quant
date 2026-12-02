@@ -67,6 +67,7 @@ def _load_runtime() -> TurboQuantRuntime:
     residual_length = int(os.getenv("TBQ_RESIDUAL_LENGTH", "16"))
     sink_tokens = int(os.getenv("TBQ_SINK_TOKENS", "4"))
     rotation_backend = os.getenv("TBQ_ROTATION_BACKEND", "hadamard")
+    use_compressed_attention = _env_bool("TBQ_COMPRESSED_ATTENTION", False)
 
     config = TurboQuantRuntimeConfig(
         model_name_or_path=model,
@@ -79,6 +80,7 @@ def _load_runtime() -> TurboQuantRuntime:
         residual_length=residual_length,
         sink_tokens=sink_tokens,
         rotation_backend=RotationBackend(rotation_backend),
+        use_compressed_attention=use_compressed_attention,
         device="auto",
     )
     rt = TurboQuantRuntime(config)
@@ -267,6 +269,7 @@ async def health() -> dict[str, Any]:
         "mode": rt.config.mode,
         "residual_length": rt.config.residual_length,
         "sink_tokens": rt.config.sink_tokens,
+        "compressed_attention": getattr(rt.config, "use_compressed_attention", False),
     }
     return {"status": "ok", "model": rt.config.model_name_or_path, "device": device, "cache": cache_info}
 

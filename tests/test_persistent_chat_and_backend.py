@@ -305,6 +305,7 @@ def test_backend_health_models_and_chat_stream():
         assert body["status"] == "ok"
         assert body["model"] == "fake-bonsai"
         assert body["cache"]["bits"] == 4
+        assert body["cache"]["compressed_attention"] is False
 
         models = client.get("/api/models")
         assert models.status_code == 200
@@ -343,3 +344,24 @@ def test_backend_health_models_and_chat_stream():
         assert fake.stream_calls and fake.stream_calls[0]["prompt"] == "user:Hi there"
         # Per-request override restored after the stream.
         assert fake.config.bits == 4
+
+
+def test_backend_load_runtime_compressed_attention_env(monkeypatch):
+    mod = _load_backend_module()
+    captured = {}
+
+    class _StubRuntime:
+        def __init__(self, config):
+            captured["config"] = config
+
+        def load(self):
+            return self
+
+    monkeypatch.setattr(mod, "TurboQuantRuntime", _StubRuntime)
+    monkeypatch.setenv("TBQ_COMPRESSED_ATTENTION", "true")
+    mod._load_runtime()
+    assert captured["config"].use_compressed_attention is True
+
+    monkeypatch.setenv("TBQ_COMPRESSED_ATTENTION", "false")
+    mod._load_runtime()
+    assert captured["config"].use_compressed_attention is False
