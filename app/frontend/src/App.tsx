@@ -7,7 +7,7 @@ import { NewChatIcon, SidebarIcon } from './components/Icons'
 import { streamChat } from './api'
 import type { Conversation, Message } from './types'
 
-const STORAGE_KEY = 'chatgpt-clone-conversations'
+const STORAGE_KEY = 'tbq-conversations'
 
 const uid = () =>
   `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`
@@ -196,7 +196,7 @@ export default function App() {
               </>
             )}
             <div className="flex items-center gap-1 rounded-xl px-3 py-1.5 text-[16px] font-medium text-text-primary">
-              ChatGPT <span className="text-text-secondary">1.58</span>
+              Ternary Bonsai <span className="text-text-secondary">1.58</span>
             </div>
           </div>
           <button

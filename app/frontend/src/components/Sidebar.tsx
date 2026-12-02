@@ -1,8 +1,8 @@
 import { useState } from 'react'
 import type { Conversation } from '../types'
 import {
+  BonsaiLogo,
   NewChatIcon,
-  OpenAILogo,
   SearchIcon,
   SidebarIcon,
   TrashIcon,
@@ -49,7 +49,7 @@ export default function Sidebar({
             <SidebarIcon />
           </button>
           <span className="text-text-secondary">
-            <OpenAILogo className="h-7 w-7" />
+            <BonsaiLogo className="h-7 w-7" />
           </span>
         </div>
 

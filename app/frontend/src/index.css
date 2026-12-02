@@ -85,7 +85,7 @@ textarea {
   animation: fade-slide-in 0.22s ease-out both;
 }
 
-/* Markdown body styles (ChatGPT look) */
+/* Markdown body styles */
 .markdown-body > *:first-child {
   margin-top: 0 !important;
 }

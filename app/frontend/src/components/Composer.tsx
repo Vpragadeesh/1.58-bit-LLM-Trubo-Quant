@@ -84,7 +84,7 @@ export default function Composer({
         )}
       </div>
       <p className="pt-2 pb-1 text-center text-xs text-text-secondary/60">
-        ChatGPT can make mistakes. Check important info.
+        Ternary Bonsai can make mistakes. Check important info.
       </p>
     </div>
   )

@@ -1,13 +1,13 @@
 # Web UI — React + FastAPI + TurboQuantRuntime
 
-A ChatGPT-style chat UI with a Python FastAPI backend that streams responses
+A dark-themed chat UI with a Python FastAPI backend that streams responses
 from a local Hugging Face model through `TurboQuantRuntime`. The backend no
 longer proxies Ollama; inference runs in-process with a TurboQuant KV cache.
 
 ## Stack
 
 - **Frontend**: React 19 + Vite + TypeScript + TailwindCSS v4
-  - ChatGPT-style dark theme, collapsible sidebar, chat history in `localStorage`
+  - Dark theme, collapsible sidebar, chat history in `localStorage`
   - Streaming responses (SSE), markdown + syntax-highlighted code blocks
   - Copy / regenerate / stop-generating
 - **Backend**: FastAPI + `TurboQuantRuntime` (`src/ternary_bonsai_turboquant`)

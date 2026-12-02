@@ -4,9 +4,9 @@ import remarkGfm from 'remark-gfm'
 import rehypeHighlight from 'rehype-highlight'
 import type { Message } from '../types'
 import {
+  BonsaiLogo,
   CheckIcon,
   CopyIcon,
-  OpenAILogo,
   RefreshIcon,
   ThumbDownIcon,
   ThumbUpIcon,
@@ -93,7 +93,7 @@ export default function ChatMessage({
   return (
     <div className="message-enter group flex gap-4 px-4 py-3">
       <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-border-chat/70 bg-main">
-        <OpenAILogo className="h-4 w-4" />
+        <BonsaiLogo className="h-4 w-4" />
       </div>
       <div className="min-w-0 flex-1 pt-0.5">
         <div className="markdown-body text-[15px] text-text-primary">
