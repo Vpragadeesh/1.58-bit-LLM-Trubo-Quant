@@ -92,6 +92,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--top-p", type=float, default=0.9)
     parser.add_argument("--system-prompt", default=DEFAULT_SYSTEM_PROMPT)
     parser.add_argument("--no-turboquant-cache", action="store_true", help="Use standard FP16 KV cache.")
+    parser.add_argument("--compressed-attention", action="store_true", help="Enable zero-materialization TurboQuant attention backend.")
     parser.add_argument(
         "--verbose",
         action=argparse.BooleanOptionalAction,
@@ -117,6 +118,12 @@ def load_model_and_tokenizer(args: argparse.Namespace):
 
     model_kwargs: dict = {"dtype": compute_dtype}
     use_4bit = bool(args.load_in_4bit and args.device.startswith("cuda") and torch.cuda.is_available())
+
+    if getattr(args, "compressed_attention", False):
+        from ternary_bonsai_turboquant.compression.attention import register_turboquant_attention
+
+        register_turboquant_attention()
+        model_kwargs["attn_implementation"] = "turboquant"
 
     if use_4bit:
         model_kwargs["quantization_config"] = BitsAndBytesConfig(
@@ -157,6 +164,7 @@ def build_cache(model, args: argparse.Namespace):
         seed=args.rotation_shift,
         residual_length=args.residual_length,
         sink_tokens=args.sink_tokens,
+        defer_materialization=getattr(args, "compressed_attention", False),
     )
 
 

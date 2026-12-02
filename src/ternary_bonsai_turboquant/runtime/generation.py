@@ -46,13 +46,26 @@ class GenerationEngine:
             if "attention_mask" in inputs:
                 chunk_kwargs["attention_mask"] = inputs["attention_mask"][:, :end_idx]
                 
-            outputs = self.loaded_model.model(
-                input_ids=chunk_ids,
-                past_key_values=past_key_values,
-                use_cache=True,
-                return_dict=True,
-                **chunk_kwargs
-            )
+            forward_kwargs = {
+                "input_ids": chunk_ids,
+                "past_key_values": past_key_values,
+                "use_cache": True,
+                "return_dict": True,
+                **chunk_kwargs,
+            }
+            try:
+                import inspect
+
+                forward = getattr(self.loaded_model.model, "forward", None)
+                if forward is not None and "logits_to_keep" in inspect.signature(forward).parameters:
+                    forward_kwargs["logits_to_keep"] = 1
+            except (TypeError, ValueError, AttributeError):
+                pass
+            try:
+                outputs = self.loaded_model.model(**forward_kwargs)
+            except TypeError:
+                forward_kwargs.pop("logits_to_keep", None)
+                outputs = self.loaded_model.model(**forward_kwargs)
             past_key_values = outputs.past_key_values
             
         new_inputs = dict(inputs)

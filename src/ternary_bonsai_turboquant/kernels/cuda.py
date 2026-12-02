@@ -50,3 +50,9 @@ def compressed_attn_scores_cuda(
 
     return compressed_attn_scores(query, code_indices, per_vector_scale, centroids, rotation_state)
 
+
+
+def compressed_attn_values_cuda(weights, code_indices, per_vector_scale, centroids):
+    from .cpu import compressed_attn_values
+
+    return compressed_attn_values(weights, code_indices, per_vector_scale, centroids)

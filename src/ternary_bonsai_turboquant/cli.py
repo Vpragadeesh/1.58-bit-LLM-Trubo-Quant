@@ -44,6 +44,7 @@ def _build_runtime(args: argparse.Namespace) -> TurboQuantRuntime:
         use_flash_attention_2=args.flash_attention_2,
         compile_model=args.compile_model,
         load_in_4bit=args.load_in_4bit,
+        use_compressed_attention=args.compressed_attention,
         bits=args.bits,
         key_bits=args.key_bits,
         value_bits=args.value_bits,
@@ -98,6 +99,8 @@ def build_parser() -> argparse.ArgumentParser:
         command_parser.add_argument("--compile-model", action="store_true")
         command_parser.add_argument("--load-in-4bit", action="store_true",
                                     help="Load model weights in 4-bit NF4 via bitsandbytes (CUDA only)")
+        command_parser.add_argument("--compressed-attention", action="store_true",
+                                    help="Enable zero-materialization TurboQuant attention backend")
         command_parser.add_argument("--trust-remote-code", action="store_true")
         command_parser.add_argument("--local-files-only", action="store_true")
 
@@ -240,18 +243,10 @@ def main(argv: list[str] | None = None) -> int:
             if filtered:
                 specs = filtered
 
-        points = run_long_context_sweep(
-            runtime,
-            lengths=args.lengths,
-            specs=specs,
-            max_new_tokens=args.max_new_tokens,
-            output_dir=args.output_dir,
-        )
+        print("| Context | Config | TTFT (s) | Decode tok/s | KV MB | FP16 Ref MB | Ratio | Peak VRAM MB | Status |", flush=True)
+        print("|---|---|---:|---:|---:|---:|---:|---:|---|", flush=True)
 
-        # Markdown summary table to stdout.
-        print("| Context | Config | TTFT (s) | Decode tok/s | KV MB | FP16 Ref MB | Ratio | Peak VRAM MB | Status |")
-        print("|---|---|---:|---:|---:|---:|---:|---:|---|")
-        for p in points:
+        def _on_point(p):
             status = "OOM" if p.oom else ("error" if p.error else "ok")
             ttft = "n/a" if p.ttft_seconds is None else f"{p.ttft_seconds:.3f}"
             dec = "n/a" if p.decode_tokens_per_second is None else f"{p.decode_tokens_per_second:.2f}"
@@ -259,7 +254,16 @@ def main(argv: list[str] | None = None) -> int:
             fp = "n/a" if p.fp16_kv_mb is None else f"{p.fp16_kv_mb:.2f}"
             ratio = "n/a" if p.compression_ratio is None else f"{p.compression_ratio:.2f}x"
             peak = "n/a" if p.cuda_peak_allocated_mb is None else f"{p.cuda_peak_allocated_mb:.2f}"
-            print(f"| {p.context_tokens} | {p.label} | {ttft} | {dec} | {kv} | {fp} | {ratio} | {peak} | {status} |")
+            print(f"| {p.context_tokens} | {p.label} | {ttft} | {dec} | {kv} | {fp} | {ratio} | {peak} | {status} |", flush=True)
+
+        points = run_long_context_sweep(
+            runtime,
+            lengths=args.lengths,
+            specs=specs,
+            max_new_tokens=args.max_new_tokens,
+            output_dir=args.output_dir,
+            on_point=_on_point,
+        )
         if args.json_output:
             print(json.dumps([dataclasses.asdict(p) for p in points], indent=2, default=str))
         return 0

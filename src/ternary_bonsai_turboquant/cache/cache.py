@@ -58,6 +58,7 @@ class TurboQuantCache(Cache):
         offloading: bool = False,
         offload_only_non_sliding: bool = True,
         allocator: TurboQuantCacheAllocator | None = None,
+        defer_materialization: bool = False,
     ):
         if config is None and num_layers is None:
             raise ValueError("Provide either config or num_layers.")
@@ -91,6 +92,7 @@ class TurboQuantCache(Cache):
         self.residual_length = residual_length
         self.sink_tokens = sink_tokens
         self.sliding_window = sliding_window
+        self.defer_materialization = defer_materialization
         layers = [
             TurboQuantCacheLayer(
                 bits=self.allocator.bits,
@@ -103,6 +105,7 @@ class TurboQuantCache(Cache):
                 sink_tokens=self.allocator.sink_tokens,
                 sliding_window=self.allocator.sliding_window,
                 layer_idx=layer_idx,
+                defer_materialization=defer_materialization,
             )
             for layer_idx in range(num_layers)
         ]
@@ -124,6 +127,7 @@ class TurboQuantCache(Cache):
         sliding_window: int | None = None,
         offloading: bool = False,
         offload_only_non_sliding: bool = True,
+        defer_materialization: bool = False,
     ) -> "TurboQuantCache":
         return cls(
             config=config,
@@ -138,6 +142,7 @@ class TurboQuantCache(Cache):
             sliding_window=sliding_window,
             offloading=offloading,
             offload_only_non_sliding=offload_only_non_sliding,
+            defer_materialization=defer_materialization,
         )
 
     def memory_stats(self) -> TurboQuantCacheStats:

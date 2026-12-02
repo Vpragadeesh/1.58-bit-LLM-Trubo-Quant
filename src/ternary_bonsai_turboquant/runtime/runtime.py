@@ -58,6 +58,7 @@ class TurboQuantRuntime:
             residual_length=self.config.residual_length,
             sink_tokens=self.config.sink_tokens,
             sliding_window=self.config.sliding_window,
+            defer_materialization=self.config.use_compressed_attention,
         )
         return TurboQuantCache.from_config(self.loaded_model.config, **kwargs)
 

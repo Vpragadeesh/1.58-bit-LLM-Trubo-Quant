@@ -39,3 +39,6 @@ clean_codebase.md
 # --- Web UI (app/frontend) ---
 app/frontend/node_modules/
 app/frontend/dist/
+
+# --- Long-context sweep outputs ---
+sweep_*/

@@ -189,3 +189,22 @@ def test_set_from_full_preserves_seq_length_with_packed_chunks():
         layer2.update(torch.randn(1, 2, 1, 8), torch.randn(1, 2, 1, 8))
     layer2.reorder_cache(torch.tensor([0]))
     assert layer2.get_seq_length() == 20
+
+
+def test_defer_materialization_keeps_at_most_two_chunks():
+    layer = TurboQuantCacheLayer(
+        bits=4,
+        mode="mse",
+        residual_length=16,
+        sink_tokens=4,
+        defer_materialization=True,
+        layer_idx=0,
+    )
+    layer.update(torch.randn(1, 2, 300, 8), torch.randn(1, 2, 300, 8))
+    for _ in range(200):
+        layer.update(torch.randn(1, 2, 1, 8), torch.randn(1, 2, 1, 8))
+        assert len(layer.packed_key_chunks) <= 2
+        assert len(layer.packed_value_chunks) <= 2
+
+    packed_tokens = sum(chunk.shape[-2] for chunk in layer.packed_key_chunks)
+    assert packed_tokens + layer.keys.shape[-2] == layer.get_seq_length()

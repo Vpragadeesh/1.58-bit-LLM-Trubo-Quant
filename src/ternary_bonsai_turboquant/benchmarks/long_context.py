@@ -128,6 +128,7 @@ def run_long_context_sweep(
     specs=None,
     max_new_tokens=32,
     output_dir=None,
+    on_point=None,
 ) -> list[LongContextPoint]:
     if specs is None:
         specs = default_sweep_specs()
@@ -160,8 +161,14 @@ def run_long_context_sweep(
             for spec in specs:
                 gc.collect()
                 if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-                    torch.cuda.reset_peak_memory_stats()
+                    try:
+                        torch.cuda.empty_cache()
+                    except Exception:
+                        pass
+                    try:
+                        torch.cuda.reset_peak_memory_stats()
+                    except Exception:
+                        pass
 
                 point = LongContextPoint(
                     context_tokens=input_tokens,
@@ -218,6 +225,16 @@ def run_long_context_sweep(
                     if torch.cuda.is_available():
                         torch.cuda.empty_cache()
                 points.append(point)
+                if on_point is not None:
+                    try:
+                        on_point(point)
+                    except Exception:
+                        pass
+                if output_dir is not None:
+                    try:
+                        _write_outputs(points, Path(output_dir))
+                    except Exception:
+                        pass
     finally:
         for key, value in saved.items():
             if value is not None:

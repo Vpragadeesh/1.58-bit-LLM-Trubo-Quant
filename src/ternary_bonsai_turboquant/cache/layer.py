@@ -13,6 +13,20 @@ except Exception as exc:  # pragma: no cover
 from ..compression import PackedTensor, RotationBackend, TurboQuantCodec, TurboQuantMode, dequantize_tensor
 from .offload import move_packed_tensor
 
+_PENDING_COMPRESSED_LAYERS: dict[int, "TurboQuantCacheLayer"] = {}
+
+
+def register_pending_compressed_layer(layer: "TurboQuantCacheLayer") -> None:
+    _PENDING_COMPRESSED_LAYERS[layer.layer_idx] = layer
+
+
+def pop_pending_compressed_layer(layer_idx: int) -> "TurboQuantCacheLayer | None":
+    return _PENDING_COMPRESSED_LAYERS.pop(layer_idx, None)
+
+
+def get_pending_compressed_layer(layer_idx: int) -> "TurboQuantCacheLayer | None":
+    return _PENDING_COMPRESSED_LAYERS.get(layer_idx)
+
 
 @dataclass(slots=True)
 class CacheMetadata:
@@ -88,6 +102,7 @@ class TurboQuantCacheLayer(CacheLayerMixin):
         sink_tokens: int = 4,
         sliding_window: int | None = None,
         layer_idx: int = 0,
+        defer_materialization: bool = False,
     ):
         super().__init__()
         if residual_length < 1:
@@ -113,6 +128,7 @@ class TurboQuantCacheLayer(CacheLayerMixin):
         self.sink_tokens = sink_tokens
         self.sliding_window = sliding_window
         self.layer_idx = layer_idx
+        self.defer_materialization = defer_materialization
         self.is_sliding = sliding_window is not None
         self.codec: TurboQuantCodec | None = None
         self.value_codec: TurboQuantCodec | None = None
@@ -348,6 +364,57 @@ class TurboQuantCacheLayer(CacheLayerMixin):
             self.keys = torch.cat([self.keys, key_states], dim=-2)
             self.values = torch.cat([self.values, value_states], dim=-2)
 
+    def _coalesce_deferred_chunks(self) -> None:
+        """Keep the deferred decode path at two packed chunks or fewer.
+
+        A freshly appended small chunk (``< 64`` tokens) is merged into its
+        predecessor while that predecessor is still ``< 256`` tokens. Any
+        remaining leading chunks are merged pairwise once they are all large
+        (``>= 64`` tokens), so the decode loop only ever walks a bounded number
+        of chunks. Chunk merging concatenates packed bytes; it never
+        re-quantizes.
+        """
+
+        key_chunks = self.packed_key_chunks
+        value_chunks = self.packed_value_chunks
+        changed = False
+
+        if (
+            len(key_chunks) >= 2
+            and key_chunks[-1].shape[-2] < 64
+            and key_chunks[-2].shape[-2] < 256
+        ):
+            merged_k = self._merge_packed_chunks(key_chunks[-2:])
+            merged_v = self._merge_packed_chunks(value_chunks[-2:])
+            if merged_k is not None and merged_v is not None:
+                self.packed_key_chunks = key_chunks[:-2] + [merged_k]
+                self.packed_value_chunks = value_chunks[:-2] + [merged_v]
+                changed = True
+
+        key_chunks = self.packed_key_chunks
+        value_chunks = self.packed_value_chunks
+        while len(key_chunks) > 2:
+            leading = key_chunks[:-1]
+            if len(leading) >= 2 and all(chunk.shape[-2] >= 64 for chunk in leading):
+                start, count = 0, len(leading)
+            else:
+                start, count = len(key_chunks) - 2, 2
+
+            merged_k = self._merge_packed_chunks(key_chunks[start : start + count])
+            merged_v = self._merge_packed_chunks(value_chunks[start : start + count])
+            if merged_k is None or merged_v is None:
+                break
+
+            key_chunks = key_chunks[:start] + [merged_k] + key_chunks[start + count :]
+            value_chunks = value_chunks[:start] + [merged_v] + value_chunks[start + count :]
+            changed = True
+
+        self.packed_key_chunks = key_chunks
+        self.packed_value_chunks = value_chunks
+        if changed:
+            self._decoded_prefix_k = None
+            self._decoded_prefix_v = None
+
     def _pack_overflow(self) -> None:
         assert self.codec is not None
         floor = self.sink_tokens + self.residual_length
@@ -376,13 +443,18 @@ class TurboQuantCacheLayer(CacheLayerMixin):
             self.packed_key_chunks.append(enc_k)
             self.packed_value_chunks.append(enc_v)
 
-            if len(self.packed_key_chunks) >= 16:
-                merged_k = self._merge_packed_chunks(self.packed_key_chunks)
-                if merged_k is not None:
-                    self.packed_key_chunks = [merged_k]
-                merged_v = self._merge_packed_chunks(self.packed_value_chunks)
-                if merged_v is not None:
-                    self.packed_value_chunks = [merged_v]
+            if self.defer_materialization:
+                self._coalesce_deferred_chunks()
+            else:
+                if len(self.packed_key_chunks) >= 16:
+                    merged_k = self._merge_packed_chunks(self.packed_key_chunks)
+                    if merged_k is not None:
+                        self.packed_key_chunks = [merged_k]
+                        self._decoded_prefix_k = None
+                    merged_v = self._merge_packed_chunks(self.packed_value_chunks)
+                    if merged_v is not None:
+                        self.packed_value_chunks = [merged_v]
+                        self._decoded_prefix_v = None
             
             self.keys = torch.cat(
                 [self.keys[..., :start, :], self.keys[..., start + overflow :, :]], dim=-2
@@ -441,6 +513,9 @@ class TurboQuantCacheLayer(CacheLayerMixin):
         self.cumulative_length += key_states.shape[-2]
         self._pack_overflow()
         self._apply_window_cap()
+        if self.defer_materialization:
+            _PENDING_COMPRESSED_LAYERS[self.layer_idx] = self
+            return key_states, value_states
         return self._materialize()
 
     def get_mask_sizes(self, query_length: int) -> tuple[int, int]:
@@ -519,16 +594,19 @@ class TurboQuantCacheLayer(CacheLayerMixin):
         self._invalidate_decode_cache()
 
     def memory_stats(self) -> CacheStatistics:
-        keys, values = self._materialize()
-        dtype_size = keys.element_size() if keys.numel() else torch.tensor([], dtype=torch.float16).element_size()
-        fp16_reference_bytes = int(keys.numel() * dtype_size * 2)
+        if self.keys.numel():
+            dtype_size = self.keys.element_size()
+        else:
+            dtype_size = 2
+        if self.max_batch_size and self.num_heads and self.head_dim:
+            fp16_reference_bytes = int(self.max_batch_size * self.num_heads * self.cumulative_length * self.head_dim * dtype_size * 2)
+        else:
+            fp16_reference_bytes = 0
         packed_bytes = sum(_packed_tensor_nbytes(chunk) for chunk in self.packed_key_chunks + self.packed_value_chunks)
         residual_bytes = _tensor_nbytes(self.keys) + _tensor_nbytes(self.values)
         codec_bytes = _codec_nbytes(self.codec)
         if self.value_codec is not self.codec:
             codec_bytes += _codec_nbytes(self.value_codec)
-        # Static per-layer codec state (rotation matrix, codebook) is reported
-        # separately and excluded from the KV-proportional footprint and ratio.
         total_bytes = packed_bytes + residual_bytes
         ratio = (fp16_reference_bytes / total_bytes) if total_bytes > 0 else 1.0
         return CacheStatistics(

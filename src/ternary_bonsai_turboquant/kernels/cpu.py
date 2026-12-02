@@ -112,3 +112,20 @@ def compressed_attn_scores(
     rotated_keys = centroids.to(device=code_indices.device, dtype=torch.float32)[code_indices.long()]
     rotated_keys = rotated_keys * per_vector_scale.unsqueeze(-1)
     return rotated_query @ rotated_keys.transpose(-1, -2)
+
+
+def compressed_attn_values(
+    weights: torch.Tensor,
+    code_indices: torch.Tensor,
+    per_vector_scale: torch.Tensor,
+    centroids: torch.Tensor,
+) -> torch.Tensor:
+    """Weighted sum of compressed values in the rotated domain.
+
+    ``weights`` is ``(*, qlen, klen)``; ``code_indices`` is ``(*, klen, dim)``.
+    Returns ``(*, qlen, dim)`` in the rotated basis (caller applies inverse
+    rotation once).
+    """
+    rotated_values = centroids.to(device=code_indices.device, dtype=torch.float32)[code_indices.long()]
+    rotated_values = rotated_values * per_vector_scale.unsqueeze(-1).to(dtype=torch.float32)
+    return weights.to(dtype=torch.float32) @ rotated_values.to(dtype=torch.float32)

@@ -31,6 +31,7 @@ class ModelLoadSpec:
     use_flash_attention_2: bool = False
     compile_model: bool = False
     load_in_4bit: bool = False
+    use_compressed_attention: bool = False
 
 
 @dataclass(slots=True)
@@ -87,7 +88,15 @@ class DefaultModelAdapter:
             model_kwargs["device_map"] = spec.device_map
         if spec.torch_dtype is not None and spec.torch_dtype != "auto":
             model_kwargs["dtype"] = getattr(torch, spec.torch_dtype) if isinstance(spec.torch_dtype, str) else spec.torch_dtype
-        if spec.use_flash_attention_2:
+        if spec.use_compressed_attention:
+            from ..compression.attention import register_turboquant_attention
+
+            register_turboquant_attention()
+            if spec.use_flash_attention_2:
+                model_kwargs["attn_implementation"] = "flash_attention_2"
+            else:
+                model_kwargs["attn_implementation"] = "turboquant"
+        elif spec.use_flash_attention_2:
             model_kwargs["attn_implementation"] = "flash_attention_2"
         else:
             model_kwargs["attn_implementation"] = "sdpa"
