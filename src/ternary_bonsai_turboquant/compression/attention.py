@@ -90,6 +90,36 @@ def _layer_attention_cache(layer, device):
     return key_centroids, value_centroids
 
 
+def _apply_attention_mask(
+    logits: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    batch_size: int,
+    q_len: int,
+    total_k: int,
+) -> torch.Tensor:
+    if attention_mask is None:
+        return logits
+    am = attention_mask
+    if am.dim() == 4:
+        if am.shape[2] == 1 and q_len != 1:
+            am = am.expand(-1, -1, q_len, -1)
+    elif am.dim() == 2:
+        am = am.view(batch_size, 1, 1, total_k)
+    else:
+        return logits
+    if am.dtype == torch.bool:
+        return logits.masked_fill(~am, float("-inf"))
+    return logits + am.to(torch.float32)
+
+
+def _format_sdpa_mask(attention_mask: torch.Tensor | None) -> torch.Tensor | None:
+    if attention_mask is None:
+        return None
+    if attention_mask.dtype == torch.bool:
+        return attention_mask
+    return attention_mask.to(torch.float32)
+
+
 def compressed_attention_forward(layer, query_states, attention_mask, scaling, *, dropout=0.0):
     B, Hq, Q, D = query_states.shape
     device = query_states.device
@@ -115,14 +145,19 @@ def compressed_attention_forward(layer, query_states, attention_mask, scaling, *
         Kref = full_k.repeat_interleave(group, dim=1)
         Vref = full_v.repeat_interleave(group, dim=1)
         if attention_mask is None:
-            mask = None
-            is_causal = True
+            K = full_k.shape[-2]
+            if K == Q:
+                mask = None
+                is_causal = True
+            else:
+                mask = torch.ones((Q, K), device=device, dtype=torch.bool).tril(diagonal=K - Q)
+                is_causal = False
         else:
-            mask = attention_mask.to(torch.float32)
+            mask = _format_sdpa_mask(attention_mask)
             is_causal = False
         ref = torch.nn.functional.scaled_dot_product_attention(
             query_states.to(torch.float32), Kref.to(torch.float32), Vref.to(torch.float32),
-            attn_mask=mask, is_causal=is_causal,
+            attn_mask=mask, is_causal=is_causal, scale=scaling,
         )
         layer._decoded_prefix_k = None
         layer._decoded_prefix_v = None
@@ -185,16 +220,7 @@ def compressed_attention_forward(layer, query_states, attention_mask, scaling, *
             parts.append(residual_logits)
 
         logits = torch.cat(parts, dim=-1) * scaling
-
-        if attention_mask is not None:
-            am = attention_mask
-            if am.dim() == 4:
-                if am.shape[2] == 1 and Q != 1:
-                    am = am.expand(-1, -1, Q, -1)
-                logits = logits + am.to(torch.float32)
-            elif am.dim() == 2:
-                am = am.view(B, 1, 1, total_k)
-                logits = logits + am.to(torch.float32)
+        logits = _apply_attention_mask(logits, attention_mask, B, Q, total_k)
 
         weights = torch.softmax(logits, dim=-1).to(torch.float32)
 
@@ -257,12 +283,7 @@ def compressed_attention_forward(layer, query_states, attention_mask, scaling, *
         logits = torch.matmul(q_grouped, full_k.unsqueeze(2).transpose(-1, -2)).reshape(
             B, Hq, Q, total
         ) * scaling
-        if attention_mask is not None:
-            am = attention_mask
-            if am.dim() == 4:
-                logits = logits + am.to(torch.float32)
-            elif am.dim() == 2:
-                logits = logits + am.view(B, 1, 1, total).to(torch.float32)
+        logits = _apply_attention_mask(logits, attention_mask, B, Q, total)
         weights = torch.softmax(logits, dim=-1).to(torch.float32).view(B, Hkv, group, Q, total)
         out = torch.matmul(weights, full_v.unsqueeze(2)).reshape(B, Hq, Q, D)
         layer._decoded_prefix_k = None
@@ -277,9 +298,9 @@ def compressed_attention_forward(layer, query_states, attention_mask, scaling, *
     full_v = torch.cat([sink_values, prefix_v, residual_values], dim=-2)
     Kref = full_k.repeat_interleave(group, dim=1).to(torch.float32)
     Vref = full_v.repeat_interleave(group, dim=1).to(torch.float32)
-    mask = None if attention_mask is None else attention_mask.to(torch.float32)
+    mask = _format_sdpa_mask(attention_mask)
     ref = torch.nn.functional.scaled_dot_product_attention(
-        q_float, Kref, Vref, attn_mask=mask, is_causal=False,
+        q_float, Kref, Vref, attn_mask=mask, is_causal=False, scale=scaling,
     )
     layer._decoded_prefix_k = None
     layer._decoded_prefix_v = None

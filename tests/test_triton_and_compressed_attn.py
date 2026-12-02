@@ -445,3 +445,183 @@ def test_triton_bfloat16_cuda():
     weights = torch.rand(B, H, Q, K, device="cuda", dtype=torch.bfloat16)
     tri_v = compressed_attn_values_triton(weights, code_indices, scales.to(torch.bfloat16), centroids.to(torch.float32))
     assert torch.isfinite(tri_v.float()).all()
+
+
+def test_compressed_attention_rectangular_cached_prefill_no_mask():
+    """Q > 1, K > Q with attention_mask=None must use bottom-right causal masking."""
+    torch.manual_seed(7)
+    B, Hq, Hkv, D = 1, 8, 2, 8
+    sink, residual = 4, 4
+    layer = TurboQuantCacheLayer(
+        bits=4,
+        mode="mse",
+        key_bits=4,
+        value_bits=3,
+        residual_length=residual,
+        sink_tokens=sink,
+        defer_materialization=True,
+        layer_idx=0,
+    )
+    k_prefix = torch.randn(B, Hkv, 10, D)
+    v_prefix = torch.randn(B, Hkv, 10, D)
+    layer.update(k_prefix, v_prefix)
+    assert layer.packed_key_chunks, "expected packed chunks after prefix update"
+
+    Q = 4
+    k_delta = torch.randn(B, Hkv, Q, D)
+    v_delta = torch.randn(B, Hkv, Q, D)
+    layer.update(k_delta, v_delta)
+
+    K = 14
+    q = torch.randn(B, Hq, Q, D)
+    scaling = 1.0 / math.sqrt(D)
+    out, _ = compressed_attention_forward(layer, q, None, scaling)
+
+    Kmat, Vmat = layer._materialize()
+    group = Hq // Hkv
+    Kref = Kmat.repeat_interleave(group, dim=1)
+    Vref = Vmat.repeat_interleave(group, dim=1)
+    bottom_right_mask = torch.ones((Q, K), dtype=torch.bool).tril(diagonal=K - Q)
+    ref = (
+        torch.nn.functional.scaled_dot_product_attention(
+            q, Kref, Vref, attn_mask=bottom_right_mask, is_causal=False, scale=scaling
+        )
+        .transpose(1, 2)
+        .contiguous()
+    )
+    assert torch.max(torch.abs(out - ref)).item() < 1e-3
+
+
+@pytest.mark.parametrize("qlen", [1, 4])
+@pytest.mark.parametrize("packed", [False, True])
+def test_compressed_attention_bool_4d_mask(qlen, packed):
+    """torch.bool 4D attention_mask must mask False positions to -inf across all paths."""
+    torch.manual_seed(11)
+    B, Hq, Hkv, D = 1, 8, 2, 8
+    sink, residual = 4, 4
+    seq = (sink + residual + 6) if packed else (sink + residual - 2)
+    layer = TurboQuantCacheLayer(
+        bits=4,
+        mode="mse",
+        key_bits=4,
+        value_bits=3,
+        residual_length=residual,
+        sink_tokens=sink,
+        defer_materialization=True,
+        layer_idx=0,
+    )
+    k = torch.randn(B, Hkv, seq, D)
+    v = torch.randn(B, Hkv, seq, D)
+    layer.update(k, v)
+    if packed:
+        assert layer.packed_key_chunks
+    else:
+        assert not layer.packed_key_chunks
+
+    q = torch.randn(B, Hq, qlen, D)
+    scaling = 0.25  # deliberately differs from 1 / sqrt(D) to test explicit scale=scaling
+
+    bool_mask = torch.ones((B, 1, qlen, seq), dtype=torch.bool)
+    # Mask out specific earlier positions and enforce bottom-right causality for qlen > 1
+    bool_mask[:, :, :, 1:3] = False
+    if qlen > 1:
+        causal = torch.ones((qlen, seq), dtype=torch.bool).tril(diagonal=seq - qlen)
+        bool_mask = bool_mask & causal.view(1, 1, qlen, seq)
+
+    out, _ = compressed_attention_forward(layer, q, bool_mask, scaling)
+
+    Kmat, Vmat = layer._materialize()
+    group = Hq // Hkv
+    Kref = Kmat.repeat_interleave(group, dim=1)
+    Vref = Vmat.repeat_interleave(group, dim=1)
+    ref = (
+        torch.nn.functional.scaled_dot_product_attention(
+            q, Kref, Vref, attn_mask=bool_mask, is_causal=False, scale=scaling
+        )
+        .transpose(1, 2)
+        .contiguous()
+    )
+    assert torch.max(torch.abs(out - ref)).item() < 1e-3
+
+
+def test_multiturn_prepare_persistent_turn_compressed_attention_parity():
+    """Multi-turn prepare_persistent_turn with packed chunks must match non-compressed cache."""
+    from types import SimpleNamespace
+    from transformers import LlamaConfig, LlamaForCausalLM
+    from ternary_bonsai_turboquant.compression import RotationBackend
+
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import cli as root_cli
+
+    torch.manual_seed(0)
+    config = LlamaConfig(
+        vocab_size=128,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=256,
+        eos_token_id=None,
+        pad_token_id=0,
+    )
+    model = LlamaForCausalLM(config).eval()
+    register_turboquant_attention()
+
+    def _run_two_turns(use_compressed_attention: bool):
+        model.set_attn_implementation("turboquant" if use_compressed_attention else "sdpa")
+        args = SimpleNamespace(
+            no_turboquant_cache=False,
+            bits=4,
+            key_bits=None,
+            value_bits=None,
+            mode="mse",
+            rotation_backend=RotationBackend.HADAMARD,
+            rotation_shift=1,
+            residual_length=8,
+            sink_tokens=2,
+            compressed_attention=use_compressed_attention,
+        )
+        turn1_ids = torch.arange(1, 17, dtype=torch.long).unsqueeze(0)
+        turn1_mask = torch.ones_like(turn1_ids)
+        cache, cached_ids, gen_ids, gen_mask, *_ = root_cli.prepare_persistent_turn(
+            model, args, None, None, turn1_ids, turn1_mask
+        )
+        out1 = model.generate(
+            gen_ids,
+            attention_mask=gen_mask,
+            max_new_tokens=4,
+            do_sample=False,
+            pad_token_id=0,
+            past_key_values=cache,
+            use_cache=True,
+        )
+        seq_len = cache.get_seq_length()
+        cached_ids = out1[:, :seq_len].detach().clone()
+        assert cache.layers[0].packed_key_chunks, "Turn 1 must populate packed_key_chunks"
+
+        # Turn 2 appends a multi-token delta (Q > 1, K > Q)
+        delta_ids = torch.arange(20, 27, dtype=torch.long).unsqueeze(0)
+        turn2_ids = torch.cat([cached_ids, delta_ids], dim=-1)
+        turn2_mask = torch.ones_like(turn2_ids)
+        cache, cached_ids, gen_ids2, gen_mask2, delta, reused, prefix_len = root_cli.prepare_persistent_turn(
+            model, args, cache, cached_ids, turn2_ids, turn2_mask
+        )
+        assert reused and delta == delta_ids.shape[-1]
+        out2 = model.generate(
+            gen_ids2,
+            attention_mask=gen_mask2,
+            max_new_tokens=4,
+            do_sample=False,
+            pad_token_id=0,
+            past_key_values=cache,
+            use_cache=True,
+        )
+        return out2, cache
+
+    out_on, cache_on = _run_two_turns(True)
+    out_off, _ = _run_two_turns(False)
+    assert torch.equal(out_on, out_off)
+    assert cache_on.layers[0]._decoded_prefix_k is None
+
